@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.98.0"
+import { unlimitedCoveredSession } from "../_shared/entitlement.ts"
 
 // New sb_secret_ keys ship as SUPABASE_SECRET_KEYS, a JSON dict keyed by
 // name. Fall back to the legacy service_role JWT until it is deactivated.
@@ -51,9 +52,22 @@ serve(async (req) => {
       return new Response(JSON.stringify({ error: 'Invalid durationSeconds' }), { status: 400, headers })
     }
 
+    // Unlimited plan: a session that started while the plan was active is never
+    // billed — even if the plan expired mid-session. Decided here, server-side, so
+    // an older app build that still calls this cannot burn an Unlimited user's
+    // credits. The RPC still runs with 0 so a scheduled-session hold is released.
+    const { data: planProfile } = await admin
+      .from('profiles')
+      .select('unlimited_expires_at')
+      .eq('id', user.id)
+      .single()
+    const coveredByUnlimited = !!planProfile && unlimitedCoveredSession(planProfile, durationSeconds)
+
     // Calculate fractional credits: 1 credit = 1 hour = 3600 seconds
     // Minimum billable: exact time (no floor imposed server-side)
-    const creditsToDeduct = Math.round((durationSeconds / 3600) * 10000) / 10000 // 4 decimal precision
+    const creditsToDeduct = coveredByUnlimited
+      ? 0
+      : Math.round((durationSeconds / 3600) * 10000) / 10000 // 4 decimal precision
 
     console.log(`[deduct-credit-hours] user=${user.id} duration=${durationSeconds}s credits=${creditsToDeduct} releaseHold=${releaseHold}`)
 

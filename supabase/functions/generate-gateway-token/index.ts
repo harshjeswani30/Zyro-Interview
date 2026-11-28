@@ -3,6 +3,7 @@
 // Supabase JWT and checking their subscription/trial status.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { resolveEntitlement } from '../_shared/entitlement.ts'
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!
 // Must match GATEWAY_HMAC_SECRET in your Cloudflare Worker secrets
@@ -15,6 +16,7 @@ const TRIAL_LIMIT_SECONDS = 600 // 10 minutes free trial
 const BUFFER_SECONDS       = 5 * 60        // 5 minute buffer for mic/speaker test screen
 const SECONDS_PER_CREDIT   = 3600          // 1 credit = 1 hour
 const MAX_TOKEN_SECONDS    = 24 * 3600     // Hard cap: never issue a token > 24 hours
+const STT_TOKEN_SECONDS    = 2 * 3600      // Own Account (stt-only) tokens; refreshed by the app
 
 async function hmacSign(message: string, secret: string): Promise<string> {
   const enc = new TextEncoder()
@@ -80,10 +82,48 @@ Deno.serve(async (req: Request) => {
 
   const userId = userData.user.id
 
+  // 2b. Own Account sessions ask for an stt-only token ({ "scope": "stt" }).
+  // Answers come from the user's own ChatGPT/Claude/Gemini, so these sessions use
+  // no credits and no trial time — but they are gated on an active Own Account
+  // unlock instead, and the token can only reach speech-to-text at the gateway.
+  const body = await req.json().catch(() => ({})) as { scope?: unknown }
+  if (body?.scope === 'stt') {
+    const { data: byokProfile, error: byokError } = await supabase
+      .from('profiles')
+      .select('byok_expires_at')
+      .eq('id', userId)
+      .single()
+
+    if (byokError || !byokProfile) {
+      console.error(`Profile fetch failed for user ${userId}:`, byokError)
+      return new Response(JSON.stringify({ error: 'Profile not found' }), { status: 403 })
+    }
+
+    const byokUntil = byokProfile.byok_expires_at ? new Date(byokProfile.byok_expires_at).getTime() : 0
+    if (!(byokUntil > Date.now())) {
+      return new Response(
+        JSON.stringify({ error: 'own_account_locked', message: 'Own Account access is not active.' }),
+        { status: 403 }
+      )
+    }
+
+    // Short-lived; the app refreshes it during a session. Never outlives the unlock
+    // by more than the usual buffer.
+    const ttlSeconds = Math.min(STT_TOKEN_SECONDS, Math.floor((byokUntil - Date.now()) / 1000) + BUFFER_SECONDS)
+    const sttExpiry = Date.now() + ttlSeconds * 1000
+    const sttPayload = `${userId}:${sttExpiry}:stt`
+    const sttToken = `${sttPayload}:${await hmacSign(sttPayload, HMAC_SECRET)}`
+
+    return new Response(
+      JSON.stringify({ token: sttToken, expiresAt: sttExpiry, tier: 'own_account', scope: 'stt', ttlSeconds }),
+      { status: 200, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+    )
+  }
+
   // 3. Check subscription / trial status
   const { data: profile, error: profileError } = await supabase
     .from('profiles')
-    .select('trial_seconds_used, sessions_balance')
+    .select('trial_seconds_used, sessions_balance, unlimited_expires_at')
     .eq('id', userId)
     .single()
 
@@ -92,9 +132,22 @@ Deno.serve(async (req: Request) => {
     return new Response(JSON.stringify({ error: 'Profile not found' }), { status: 403 })
   }
 
+  // Unlimited plan first: full token for the whole session cap, independent of how
+  // long the plan has left — a session started on the plan may finish after it ends.
+  if (resolveEntitlement(profile).unlimited) {
+    const ttl = MAX_TOKEN_SECONDS
+    const unlimitedExpiry = Date.now() + ttl * 1000
+    const unlimitedPayload = `${userId}:${unlimitedExpiry}`
+    const unlimitedToken = `${unlimitedPayload}:${await hmacSign(unlimitedPayload, HMAC_SECRET)}`
+    return new Response(
+      JSON.stringify({ token: unlimitedToken, expiresAt: unlimitedExpiry, tier: 'unlimited', ttlSeconds: ttl }),
+      { status: 200, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+    )
+  }
+
   // Live schema has no subscription_status column (verified 2026-09-12) —
-  // paid status is derived solely from sessions_balance (Razorpay grants
-  // credits only). Do not add a subscription_status read here: it would 42703.
+  // paid status is derived from sessions_balance (raw, not minus held credits:
+  // a scheduled session spends its own held credit).
   const isPaid = (profile.sessions_balance ?? 0) > 0
   const trialUsed = profile.trial_seconds_used ?? 0
   const trialExpired = !isPaid && trialUsed >= TRIAL_LIMIT_SECONDS

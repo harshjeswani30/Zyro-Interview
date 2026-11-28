@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.98.0"
+import { balanceResult } from "./balance.ts"
 
 // New sb_secret_ keys ship as SUPABASE_SECRET_KEYS, a JSON dict keyed by
 // name. Fall back to the legacy service_role JWT until it is deactivated.
@@ -47,7 +48,7 @@ serve(async (req) => {
     // 2. Read the caller's balance — identity is from token, never from request body
     const { data: profile, error: profileError } = await admin
       .from('profiles')
-      .select('sessions_balance, trial_seconds_used, held_credits, credits_used_total')
+      .select('sessions_balance, trial_seconds_used, held_credits, credits_used_total, unlimited_expires_at, byok_expires_at')
       .eq('id', user.id)
       .single()
 
@@ -59,28 +60,8 @@ serve(async (req) => {
       return new Response(JSON.stringify({ error: 'Profile not found' }), { status: 404, headers })
     }
 
-    const TRIAL_LIMIT = 600
-    const rawBalance = Number(profile.sessions_balance ?? 0)
-    const heldCredits = Number(profile.held_credits ?? 0)
-    // effective_balance = balance minus already-reserved scheduled session credits
-    const effectiveBalance = Math.max(0, rawBalance - heldCredits)
-
-    const allowed =
-      effectiveBalance > 0 ||
-      (profile.trial_seconds_used ?? 0) < TRIAL_LIMIT
-
-    return new Response(
-      JSON.stringify({
-        allowed,
-        sessions_balance: rawBalance,
-        effective_balance: effectiveBalance,
-        held_credits: heldCredits,
-        credits_used_total: Number(profile.credits_used_total ?? 0),
-        trial_seconds_used: profile.trial_seconds_used,
-        reason: allowed ? null : 'insufficient_balance'
-      }),
-      { status: 200, headers }
-    )
+    // Unlimited plan, then spendable credits, then trial — see ./balance.ts.
+    return new Response(JSON.stringify(balanceResult(profile)), { status: 200, headers })
 
   } catch (err: any) {
     console.error('[check-balance] Error:', err)

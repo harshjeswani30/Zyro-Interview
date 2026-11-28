@@ -3,6 +3,8 @@ import { cors } from 'hono/cors'
 import { buildQuestionGeneratorPrompt } from './prompts/questionGenerator'
 import { getRelevantExamplesFromBank } from './data/questionBank'
 import { resumeRoutes } from './resume/routes'
+import { verifyGatewayToken, isPathAllowedForScope } from './gatewayToken'
+import { refineResume, geminiChat, unwrapSingleObject, GEMINI_MAX_OUTPUT_TOKENS } from './resumeExtract'
 
 interface Env {
   GROQ_KEY_1?: string
@@ -47,6 +49,9 @@ interface Env {
   OPENROUTER_APP_NAME?: string
   SUPABASE_URL?: string
   SUPABASE_ANON_KEY?: string
+  // Résumé extraction (Gemini 3.5 Flash-Lite). Live answers do NOT use this.
+  // Set via: npx wrangler secret put GEMINI_API_KEY
+  GEMINI_API_KEY?: string
   // ── Gateway Auth ──
   // Shared HMAC secret between this Worker and the Supabase Edge Function.
   // Set via: npx wrangler secret put GATEWAY_HMAC_SECRET
@@ -229,49 +234,7 @@ function gatewayCorsHeaders(originHeader: string | undefined): Record<string, st
 // HMAC Auth Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * Verifies a gateway token of the form "userId:expiryEpoch:hmacSignature".
- * The HMAC is SHA-256 keyed with GATEWAY_HMAC_SECRET.
- * Returns the userId on success, null on failure.
- * This runs entirely in-process (WebCrypto) — zero external calls, ~0ms overhead.
- */
-async function verifyGatewayToken(
-  token: string,
-  secret: string
-): Promise<string | null> {
-  if (!token || !secret) return null
-  const parts = token.split(':')
-  if (parts.length !== 3) return null
-  const [userId, expiryStr, signature] = parts
-
-  // 1. Check expiry first (cheap integer comparison)
-  const expiry = parseInt(expiryStr, 10)
-  if (isNaN(expiry) || Date.now() > expiry) return null
-
-  // 2. Verify HMAC signature
-  const enc = new TextEncoder()
-  const key = await crypto.subtle.importKey(
-    'raw',
-    enc.encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  )
-  const expectedSigBuffer = await crypto.subtle.sign('HMAC', key, enc.encode(`${userId}:${expiryStr}`))
-  const expectedSig = Array.from(new Uint8Array(expectedSigBuffer))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('')
-
-  // Constant-time comparison to prevent timing attacks
-  if (expectedSig.length !== signature.length) return null
-  let diff = 0
-  for (let i = 0; i < expectedSig.length; i++) {
-    diff |= expectedSig.charCodeAt(i) ^ signature.charCodeAt(i)
-  }
-  if (diff !== 0) return null
-
-  return userId
-}
+// Gateway token verification (full vs stt scope) lives in ./gatewayToken.
 
 const app = new Hono<{ Bindings: Env }>()
 
@@ -323,12 +286,23 @@ app.use('/gateway/*', async (c, next) => {
   // element, so those callers pass the same token as ?token= on the URL. The
   // header is preferred everywhere else.
   const token = c.req.header('x-gateway-token') || c.req.query('token') || ''
-  const userId = await verifyGatewayToken(token, secret)
+  const verified = await verifyGatewayToken(token, secret)
+  const userId = verified?.userId
 
-  if (!userId) {
+  if (!verified || !userId) {
     return c.json(
       { error: 'Unauthorized', message: 'Valid gateway token required. Please restart the app.' },
       401,
+      { ...gatewayCorsHeaders(c.req.header('Origin')) }
+    )
+  }
+
+  // Own Account sessions get an stt-only token: answers come from the user's own
+  // ChatGPT/Claude/Gemini, so only speech-to-text may run on Zyro's keys.
+  if (!isPathAllowedForScope(verified.scope, c.req.path)) {
+    return c.json(
+      { error: 'Forbidden', message: 'This session uses your own AI account; only transcription runs on Zyro.' },
+      403,
       { ...gatewayCorsHeaders(c.req.header('Origin')) }
     )
   }
@@ -381,6 +355,7 @@ app.get('/gateway', (c) => {
     providerCount: keys.length,
     supportedModels: {
       llm: ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile'],
+      resumeExtract: ['gemini-3.5-flash-lite', 'openai/gpt-oss-120b (fallback)'],
       stt: ['whisper-large-v3-turbo', 'deepgram-nova-2'],
       vision: ['qwen/qwen3.8-27b', 'qwen/qwen3.6-27b'],
       tts: ['cartesia/sonic-preview']
@@ -1051,6 +1026,31 @@ app.post('/gateway/llm', async (c) => {
   }, 503)
 })
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 3b. RESUME REFINE (desktop Setup) — Gemini 3.5 Flash-Lite, whole résumé, no trim
+// ─────────────────────────────────────────────────────────────────────────────
+app.post('/gateway/resume-refine', async (c) => {
+  let body: any
+  try {
+    body = await c.req.json()
+  } catch {
+    return c.json({ error: 'Invalid JSON body' }, 400)
+  }
+  const resumeText = typeof body?.resume_text === 'string' ? body.resume_text.trim() : ''
+  if (!resumeText) return c.json({ error: 'resume_text is required' }, 400)
+
+  const result = await refineResume(resumeText, {
+    geminiKey: c.env.GEMINI_API_KEY?.trim(),
+    groqKeys: getOrderedKeys(extractGroqKeys(c.env), 'analyze')
+  })
+  const cors = gatewayCorsHeaders(c.req.header('Origin'))
+  if ('error' in result) return c.json({ error: result.error }, 503, cors)
+  console.log(
+    `[ResumeRefine] ${result.provider} in=${resumeText.length} out=${result.text.length} truncated=${result.truncated}`
+  )
+  return c.json(result, 200, cors)
+})
+
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // 4. VISION (Groq Qwen3.8 Vision — 5-Key Rotation + SSE Streaming)
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1478,19 +1478,23 @@ app.post('/gateway/analyze', async (c) => {
   const { task, context } = await c.req.json()
 
   let prompt = ''
+  // parse-resume: the FULL résumé goes to Gemini 3.5 Flash-Lite (no trim). The
+  // trimmed copy is only for the Groq fallback, whose context is far smaller.
+  let geminiPrompt = ''
   if (task === 'parse-resume') {
-    const resumeText = trimText(context.resume_text, 24000)
-    prompt = `Extract structured information from this resume:
+    const buildParsePrompt = (resumeText: string): string => `Extract structured information from this resume:
 ${resumeText}
 
-Return strictly JSON with:
+Return strictly ONE JSON object (not an array) with:
 - name, email, phone
 - skills (array)
 - experience (array of objects with company, role, duration, responsibilities)
 - education (array)
 - projects (array)
 
-If any field is missing, return empty string/array, never null. Keep arrays concise and factual.`
+Include EVERY role and project in the resume, however long it is. If any field is missing, return empty string/array, never null. Keep arrays factual.`
+    geminiPrompt = buildParsePrompt(typeof context.resume_text === 'string' ? context.resume_text : '')
+    prompt = buildParsePrompt(trimText(context.resume_text, 24000))
   } else if (task === 'generate-questions') {
     const num = Number(context.num_questions || 10)
     const exp = String(context.experience || 'Fresher (0 years)')
@@ -1594,7 +1598,18 @@ RETURN STRICTLY A JSON OBJECT:
   let llmContent = ''
   let lastError: any = null
 
-  for (let i = 0; i < orderedKeys.length; i++) {
+  if (geminiPrompt && c.env.GEMINI_API_KEY?.trim()) {
+    const g = await geminiChat(c.env.GEMINI_API_KEY.trim(), {
+      messages: [{ role: 'user', content: geminiPrompt }],
+      temperature: 0.1,
+      maxTokens: GEMINI_MAX_OUTPUT_TOKENS,
+      json: true
+    })
+    if (g.ok) llmContent = g.content
+    else console.warn(`[Analyze] Gemini parse-resume failed (${g.status}): ${g.body} — falling back to Groq`)
+  }
+
+  for (let i = 0; i < orderedKeys.length && !llmContent; i++) {
     const apiKey = orderedKeys[i]
     const keyId = apiKey.slice(0, 10) + '...'
 
@@ -1637,7 +1652,8 @@ RETURN STRICTLY A JSON OBJECT:
     return c.json({ error: `Failed to complete ${task} after trying all Groq keys`, details: lastError }, 500)
   }
 
-  const parsed = tryParseJsonObject(llmContent)
+  const rawParsed = tryParseJsonObject(llmContent)
+  const parsed = task === 'parse-resume' ? (unwrapSingleObject(rawParsed) as any) : rawParsed
   if (!parsed) {
     return c.json({ error: 'Invalid JSON from LLM', raw: llmContent }, 500)
   }
