@@ -5,8 +5,11 @@ import { getRelevantExamplesFromBank } from './data/questionBank'
 import { resumeRoutes } from './resume/routes'
 import { verifyGatewayToken, isPathAllowedForScope } from './gatewayToken'
 import { refineResume, geminiChat, unwrapSingleObject, GEMINI_MAX_OUTPUT_TOKENS } from './resumeExtract'
+import { callClaude, claudeEnabled, type ClaudeEnv } from './claude'
 
-interface Env {
+// ANTHROPIC_API_KEY (secret) puts /gateway/llm and /gateway/vision on Claude first, with
+// the Groq key loop as backup. LLM_PROVIDER=groq switches back to Groq/Qwen entirely.
+interface Env extends ClaudeEnv {
   GROQ_KEY_1?: string
   GROQ_KEY_2?: string
   GROQ_KEY_3?: string
@@ -353,11 +356,13 @@ app.get('/gateway', (c) => {
   return c.json({
     status: 'healthy',
     providerCount: keys.length,
+    // Which provider answers first right now (never exposes the key itself).
+    primaryLlm: claudeEnabled(c.env) ? c.env.CLAUDE_MODEL || 'claude-haiku-5-5' : 'groq',
     supportedModels: {
-      llm: ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile'],
+      llm: ['claude-haiku-5-5 (primary when ANTHROPIC_API_KEY is set)', 'openai/gpt-oss-120b (backup)'],
       resumeExtract: ['gemini-3.5-flash-lite', 'openai/gpt-oss-120b (fallback)'],
       stt: ['whisper-large-v3-turbo', 'deepgram-nova-2'],
-      vision: ['qwen/qwen3.8-27b', 'qwen/qwen3.6-27b'],
+      vision: ['claude-haiku-5-5 (when ANTHROPIC_API_KEY is set)', 'qwen/qwen3.8-27b (backup)'],
       tts: ['cartesia/sonic-preview']
     }
   })
@@ -906,6 +911,23 @@ app.post('/gateway/llm', async (c) => {
   // dropped so they can't inject provider-level options through this proxy.
   const requestedTokens = Math.min(rawBody.max_completion_tokens || rawBody.max_tokens || 1600, 1600)
 
+  // Claude Haiku 5.5 answers first. Backup only: if Claude can't answer (outage,
+  // overload, refusal before the first word) after one quick retry, the request runs
+  // the Groq key loop below exactly as before the switch.
+  if (claudeEnabled(c.env)) {
+    const claude = await callClaude(c.env, {
+      messages: Array.isArray(rawBody.messages) ? rawBody.messages : [],
+      maxTokens: requestedTokens,
+      stream: wantsStream,
+      headers: gatewayCorsHeaders(c.req.header('Origin')),
+      label: 'llm',
+      maxAttempts: 2,
+      maxWaitMs: 500
+    })
+    if (claude.response) return claude.response
+    console.warn(`[Gateway LLM] Claude could not answer (${claude.reason}) — backup: Groq key loop`)
+  }
+
   const payload = {
     model,
     messages: Array.isArray(rawBody.messages) ? rawBody.messages : [],
@@ -1137,12 +1159,30 @@ app.post('/gateway/vision', async (c) => {
     return c.json({ error: 'Invalid JSON body' }, 400)
   }
 
+  // Opt-in SSE streaming: normalize a truthy-but-not-`true` value to a real boolean.
+  const wantsStream = rawBody.stream === true
+
+  // Claude Haiku 5.5 reads the screenshot first (same newest-3-images clamp). Backup
+  // only: if Claude can't answer after one quick retry, Qwen runs on the Groq key loop.
+  if (claudeEnabled(c.env)) {
+    const clamped = clampVisionImages(Array.isArray(rawBody.messages) ? rawBody.messages : [])
+    if (clamped.length === 0) return c.json({ error: 'messages[] is required' }, 400)
+    const claude = await callClaude(c.env, {
+      messages: clamped,
+      maxTokens: Math.min(rawBody.max_completion_tokens || rawBody.max_tokens || 1600, 4096),
+      stream: wantsStream,
+      headers: gatewayCorsHeaders(c.req.header('Origin')),
+      label: 'vision',
+      maxAttempts: 2,
+      maxWaitMs: 500
+    })
+    if (claude.response) return claude.response
+    console.warn(`[Gateway Vision] Claude could not answer (${claude.reason}) — backup: Groq Qwen key loop`)
+  }
+
   if (orderedKeys.length === 0) {
     return c.json({ error: 'No Groq provider keys configured for vision' }, 503)
   }
-
-  // Opt-in SSE streaming: normalize a truthy-but-not-`true` value to a real boolean.
-  const wantsStream = rawBody.stream === true
 
   // max_tokens is deprecated upstream; accept it on the wire, send the new field.
   // model is forced here, so a client-supplied one is dropped rather than honoured.

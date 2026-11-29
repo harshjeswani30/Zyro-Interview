@@ -11,7 +11,7 @@ import { defineConfig } from 'vitest/config'
 export default defineConfig({
   test: {
     environment: 'node',
-    include: ['src/resume/**/*.test.ts', 'src/vision.test.ts', 'src/resumeExtract.test.ts', 'src/gatewayToken.test.ts'],
+    include: ['src/resume/**/*.test.ts', 'src/vision.test.ts', 'src/claude.test.ts', 'src/resumeExtract.test.ts', 'src/gatewayToken.test.ts'],
     testTimeout: 20_000
   }
 })
