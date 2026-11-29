@@ -1,5 +1,7 @@
 // aiService.ts - Logic moved to main process via IPC
 import { classifyIntent, IntentResult } from './pipeline/intentClassifier'
+import { buildRetrievalQuery } from './pipeline/retrievalQuery'
+import { buildResumeContext } from './pipeline/resumeContext'
 import { planAnswer, AnswerPlan } from './pipeline/answerPlanner'
 import { enforceHumanLikeness, normalizeBulletFormatting } from './pipeline/humanLikeness'
 import { inspectAndSanitizeAnswerCode } from './pipeline/codeSanityCheck'
@@ -32,8 +34,14 @@ export interface SessionData {
   codingLanguage?: string
   interviewContent?: string
   activeKbId?: string
+  /** RAG source of the active knowledge base ('kb_<title>'); unset = General AI Mode. */
+  activeKbSource?: string
   sessionStartedFromSchedule?: boolean
   hasHold?: boolean
+  /** Own Account sessions answer through the user's own AI accounts and are not metered. */
+  aiSource?: 'gateway' | 'own_account'
+  /** Set by main for sessions started on an active Unlimited plan: unmetered for the whole session. */
+  unlimited_expires_at?: string | null
   /** 1–2 answer languages the user configured (raw config; normalized on init). */
   responseLanguages?: string[]
 }
@@ -76,7 +84,7 @@ function getExperienceContext(): string {
 - The candidate is a FRESHER. They have NO prior full-time paid work experience at any company.
 - The company name in the context (${targetCompany}) is the company they are CURRENTLY INTERVIEWING FOR — NOT a place they have worked at. NEVER say "I worked at ${targetCompany}" or treat it as a past employer.
 - NEVER say "In my previous role at [any company]" or fabricate job titles, work durations, or employers.
-- For "tell me about yourself": Introduce yourself as a ${sessionContext.role}. Mention your transition from education to professional work and highlight your project achievements as your primary "work" evidence.
+- For "tell me about yourself": Introduce yourself as a recent graduate who is applying for the ${sessionContext.role || 'this'} role, NOT as someone already working as one. Mention your transition from education to professional work and highlight your project achievements as your primary "work" evidence.
 - For technical/behavioral questions: Focus heavily on the personal/college/internship projects listed in your resume. Treat them with the same importance as jobs.
 - Confidence is key — frame your project experience as high-quality practical work.
 `
@@ -134,7 +142,21 @@ export function initAI(data: SessionData): void {
   }
   if (data.interviewContent && window.api?.indexLocalContent) {
     window.api.indexLocalContent('interview_content', data.interviewContent).catch(() => {})
+  } else {
+    // No cheat sheet this session — drop a stale one so it can't surface in answers.
+    window.api?.clearLocalContent?.('interview_content').catch(() => {})
   }
+}
+
+/**
+ * RAG sources this session may draw from: the résumé, the cheat sheet, and ONLY the
+ * active knowledge base. Without this every KB ever saved was searched, so notes for
+ * company B surfaced while company A's KB was the active one.
+ */
+function activeRagSources(): string[] {
+  const sources = ['resume', 'interview_content']
+  if (sessionContext?.activeKbSource) sources.push(sessionContext.activeKbSource)
+  return sources
 }
 
 /** The locale the recogniser is being run with. Single source of truth for STT. */
@@ -153,8 +175,53 @@ export async function parseResumePDF(base64Data: string): Promise<string> {
   return await window.api.parsePdf(base64Data)
 }
 
-export async function refineResumeWithAI(rawText: string): Promise<string> {
-  if (!sessionContext) return rawText
+export interface RefinedResume {
+  text: string
+  /** Shown to the user when the stored résumé may not be the complete, structured version. */
+  warning?: string
+}
+
+/**
+ * Résumé → structured Markdown, with NOTHING cut off. The whole text goes to Gemini
+ * 3.5 Flash-Lite via the gateway (/gateway/resume-refine); there is no client-side
+ * trim and no token cap. Live interview answers are unaffected — they stay on gpt-oss.
+ */
+export async function refineResumeWithAI(rawText: string): Promise<RefinedResume> {
+  const raw = rawText.trim()
+  if (!raw) return { text: raw }
+
+  if (window.api?.refineResume) {
+    const res = await window.api.refineResume(raw).catch((e: unknown) => ({
+      status: 'error' as const,
+      error: String(e)
+    }))
+    if (res.status === 'ok' && res.text?.trim()) {
+      return res.truncated
+        ? {
+            text: res.text,
+            warning: 'Your resume is extremely long, so its last part may be missing. Please check it in the resume list.'
+          }
+        : { text: res.text }
+    }
+    if (res.status === 'error') {
+      // Keep the complete raw text rather than lose content to a failed extraction.
+      console.error('[AI] Resume extraction failed, storing raw text:', res.error)
+      return { text: raw, warning: 'AI formatting failed, so your resume was saved as plain text (nothing was removed).' }
+    }
+    // status 'unsupported': the deployed gateway predates /gateway/resume-refine.
+  }
+  return legacyRefineResume(raw)
+}
+
+/**
+ * Fallback for a gateway without /gateway/resume-refine. /gateway/llm caps output at
+ * 1600 tokens, which would drop the end of a long résumé — so a long one is stored as
+ * its complete raw text instead of a lossy structured version.
+ */
+async function legacyRefineResume(raw: string): Promise<RefinedResume> {
+  if (raw.length > LEGACY_REFINE_SAFE_CHARS) {
+    return { text: raw, warning: 'Saved your full resume as plain text (nothing was removed).' }
+  }
 
   const systemPrompt = `You are a professional resume parser and information extractor.
 TASK: Extract ALL information from the raw resume text and structure it clearly.
@@ -175,27 +242,48 @@ GUIDELINES:
 - Output: ONLY the structured Markdown content. No greetings, no commentary, no extra text.`
 
   try {
-    return await window.api.generateAnswer({
-      transcript: `Extract and structure ALL information from this resume:\n\n${rawText.substring(0, 8000)}`,
+    const text = await window.api.generateAnswer({
+      transcript: `Extract and structure ALL information from this resume:\n\n${raw}`,
       model: MODEL_NAME,
       systemPrompt,
-      maxTokens: 1200
+      maxTokens: 1600
     })
+    return text?.trim() && text !== 'No response.' ? { text } : { text: raw }
   } catch (err) {
     console.error('[AI] Resume Refinement Error:', err)
-    return rawText // fallback to raw text if AI fails
+    return { text: raw } // fallback to raw text if AI fails
   }
+}
+
+/** Below this a résumé's structured form fits the legacy 1600-token output cap. */
+const LEGACY_REFINE_SAFE_CHARS = 5000
+
+/**
+ * The Setup field "Applying for Role" is the job the candidate is interviewing FOR.
+ * Without this rule the model read "role: X" as the candidate's current title and
+ * answered "As an X, I…" / "In my role as X…" for a job they do not have yet.
+ */
+function targetRoleRule(): string {
+  const role = sessionContext?.role?.trim()
+  if (!role) return ''
+  const at = sessionContext?.company?.trim() ? ` at ${sessionContext.company.trim()}` : ''
+  return `- TARGET ROLE (CRITICAL): "${role}"${at} is the position I am APPLYING for in this interview. I do NOT hold it yet. Never say "as a ${role}, I…", "in my role as ${role}" or "I currently work as ${role}". Say "for this ${role} role" or "in the ${role} role I'm applying for". My current and past titles come ONLY from my resume / work history (if my resume already shows the same title, I may say so).`
 }
 
 function getIntroTemplate(): string {
   if (!sessionContext) return ''
   const { name, role, company, experienceLevel, experienceDuration, workHistory } = sessionContext
 
-  const fresherIntro = `I am ${name}, a ${role}${company ? ` applying for the role at ${company}` : ''}. I recently completed my studies and have been deeply involved in building several key projects that demonstrate my skills in [Reference specific skills/tech from resume]. I am excited to bring this hands-on project experience to a professional environment.`
+  // `role` is the Setup field "Applying for Role": the position the candidate WANTS,
+  // not their current title. The templates used to open with "I am <name>, a <role>",
+  // which made every introduction claim the candidate already holds that job.
+  const target = `${role?.trim() ? `the ${role.trim()} role` : 'this role'}${company ? ` at ${company}` : ''}`
 
-  const expNoHistory = `I am ${name}, a ${role} with ${experienceDuration || 'some'} of experience. My background focuses on [Mention key skills from resume], and I have successfully delivered projects such as [Mention 1-2 major projects from resume]. I am looking forward to contributing my expertise${company ? ` to ${company}` : ''}.`
+  const fresherIntro = `I am ${name}. I recently completed my studies and have been deeply involved in building several key projects that demonstrate my skills in [Reference specific skills/tech from resume]. I am now applying for ${target}, and I am excited to bring this hands-on project experience to a professional environment.`
 
-  const expWithHistory = `I am ${name}, a ${role} with ${experienceDuration || 'some'} of professional experience. ${workHistory}. Throughout my career, I've prioritized [Key theme from resume], and I'm particularly proud of my work on [Project from resume]. I am now seeking a new challenge${company ? ` at ${company}` : ''}.`
+  const expNoHistory = `I am ${name}, and I have ${experienceDuration || 'some'} of experience as [my current or most recent title from the resume]. My background focuses on [Mention key skills from resume], and I have successfully delivered projects such as [Mention 1-2 major projects from resume]. I am now applying for ${target}, where I want to contribute this expertise.`
+
+  const expWithHistory = `I am ${name}, and I have ${experienceDuration || 'some'} of professional experience. ${workHistory}. Throughout my career, I've prioritized [Key theme from resume], and I'm particularly proud of my work on [Project from resume]. I am now applying for ${target} as my next challenge.`
 
   let template = ''
   if (experienceLevel === 'fresher') template = fresherIntro
@@ -234,7 +322,7 @@ function getAnswerFormatContract(intent: string, answerPlan?: AnswerPlan): strin
   let skeleton: string
   switch (intent) {
     case 'identity':
-      skeleton = `- Point 1: Who you are — name, current role, and years/level of experience.
+      skeleton = `- Point 1: Who you are — name, your CURRENT or most recent title from the resume (not the role you are applying for), and years/level of experience.
 - Point 2: Your core technical strengths, named explicitly from the resume.
 - Point 3: One flagship project or achievement with a concrete outcome.
 - Point 4: One more project or responsibility that shows range.
@@ -243,12 +331,31 @@ function getAnswerFormatContract(intent: string, answerPlan?: AnswerPlan): strin
 
     case 'behavioral':
     case 'project_deepdive':
-      skeleton = `- Point 1: Direct personal approach or context — how I start, review guidelines, or understand the goal and requirements.
-- Point 2: The constraint, challenge, or edge case — what makes this tricky or what edge case needs care (ambiguity, class overlap, low contrast, tight SLA).
-- Point 3: Practical execution & tooling — the specific tools (e.g. CVAT, Label Studio, Git), taxonomy, or workflow steps I follow.
-- Point 4: Edge case handling & resolution — how I flag ambiguities, consult documentation or leads, and avoid guessing.
-- Point 5: Quality review & validation — how I verify correctness (spot-checking, calibration samples, or feedback loops).
-- Point 6: Outcome & delivery — delivering reliable, accurate results consistently on schedule.`
+      skeleton = `- Point 1: My direct answer: the situation, or how I approach this, in plain words.
+- Point 2: What made it tricky, or the part that needs the most care.
+- Point 3: What I actually did, step by step, with the tools and methods from MY resume or notes that fit THIS question.
+- Point 4: How I checked that it worked, or how I handled what went wrong.
+- Point 5: The outcome, and what I learned or would do again.
+- Use only the points the question needs. Every point must be about THIS question, not a generic workflow.`
+      break
+
+    case 'hr_personal':
+      skeleton = `- This is an HR / personal question. Answer like a confident, honest person, NOT like a technical expert.
+- Point 1: The direct answer in one plain sentence (the strength, the reason, yes/no with a short condition, the number if the candidate gave one).
+- Point 2: One short, real reason or example from my resume or background that backs it up.
+- Point 3 (only if useful): a positive, forward-looking close tied to this role or company.
+- No technical jargon, tools, metrics or statistics unless the question asks for them. Never invent a salary figure, notice period, date or personal fact that is not in the resume or notes. If it is not given, answer in general words.`
+      break
+
+    case 'work_experience':
+      skeleton = `- Point 1: Where you have worked — company name, your role and how long — taken ONLY from the resume / work history, most recent first.
+- Point 2: Your main day-to-day responsibilities in that role.
+- Point 3: The tools, technologies and processes you used there, named explicitly from the resume.
+- Point 4: One concrete project or achievement there, with a realistic outcome or metric from the resume.
+- Point 5: The earlier company or role, if the resume has one — what you did there. Otherwise one more responsibility or achievement.
+- Point 6: What that experience taught you and why it makes you a fit for this role.
+- If the question names a specific skill or tool, focus every point on where and how YOU used that skill at work.
+- If the candidate is a fresher, present the internships and projects from the resume as the experience. Never invent an employer.`
       break
 
     case 'system_design':
@@ -260,15 +367,37 @@ function getAnswerFormatContract(intent: string, answerPlan?: AnswerPlan): strin
 - Point 6: A real-world example of this pattern in production.`
       break
 
+    case 'general_factual': {
+      // ADAPTIVE mode — see planAnswer. The keyword classifier only knows English and
+      // Hinglish, so for every other language (and odd phrasings) the model routes
+      // the question itself, by meaning.
+      const lang = sessionContext?.codingLanguage || 'python'
+      skeleton = `The question may be in ANY language. First decide silently, by its MEANING (not by keywords), which ONE type it is, then follow only that type's point order:
+E) HR / PERSONAL — strengths, weaknesses, salary, notice period, why this company, why should we hire you, five-year plan, shifts, relocation, hobbies, "any questions for us":
+- 2 to 4 short, honest, human points in first person. No technical jargon, tools or metrics. Never invent a salary, date or personal fact that is not in the resume or notes.
+A) ABOUT THE CANDIDATE — self-introduction, work experience, previous companies, projects, education, or "how would you handle / approach X":
+- Answer in first person as the candidate, grounded ONLY in the resume, work history and introduction template below. Never invent employers, titles or numbers.
+- Self-intro: who you are → core strengths → flagship project → range → why this role.
+- Experience: company, role, duration → responsibilities → tools → concrete achievement → what it taught you.
+- Situational: my approach → the tricky part → tools and steps → how I handle edge cases → how I verify → outcome.
+B) A CONCEPT, DEFINITION or COMPARISON:
+- Still first person, as the candidate explaining it: direct definition → how it works → when I would use it vs the main alternative and why → where I have used it in my own work (only if the resume or notes show it).
+C) A CODING / DSA PROBLEM:
+- Use these bold labels on their own lines: **Understanding**, **Approach**, then ONE complete fenced \`${lang}\` code block, then **Dry Run**, **Complexity**. Under each label write "- " bullets. The labels and the code block are the only lines allowed without "- ".
+D) A SYSTEM DESIGN question:
+- Requirements and scale → components → data store and why → scaling (cache, queues, sharding) → main trade-off.`
+      break
+    }
+
     case 'definitional':
     case 'technical_concept':
     default:
-      skeleton = `- Point 1: The direct definition or direct answer — one precise sentence, no filler.
-- Point 2: How it actually works internally — the mechanism, not just the label.
-- Point 3: WHEN to use this versus the most common alternative, and WHY one wins over the other in that scenario.
-- Point 4: The failure mode — what breaks or degrades if this is applied incorrectly or ignored.
-- Point 5: A concrete real-world example with a specific outcome or metric.
-- Point 6 (only if genuinely needed): A best-practice edge case or nuance a senior practitioner would know.`
+      skeleton = `- Point 1: The direct definition or direct answer, one precise sentence, no filler.
+- Point 2: How it actually works, the mechanism, not just the label.
+- Point 3: When I would use this versus the most common alternative, and why.
+- Point 4: Where I have used it in my own work (only if my resume or notes show it), otherwise a concrete real-world example.
+- Point 5 (only if genuinely needed): a common mistake or nuance that matters in practice.
+- Still speak as the candidate ("I", "in my experience"), never as a textbook or a third person.`
       break
   }
 
@@ -281,19 +410,17 @@ STRUCTURE RULES:
 2. Each bullet sits on its OWN line. Never put two bullets on one line. Never join bullets with commas.
 3. Each bullet is ONE complete, self-contained sentence. Simple factual bullets: 10-18 words. Behavioral, technical depth, or reasoning bullets: up to 30 words if needed to be precise — never pad, never cut depth.
 4. The FIRST character of your reply is "-". No opening line, no preamble, no "Here is", no restating the question, no closing summary paragraph.
-5. Produce ${min} to ${max} bullets. Never fewer than ${min}. Quality over padding: if you only have ${min} real points, stop at ${min}.
+5. Produce ${min} to ${max} bullets. Quality over padding: if you only have ${min} real points, stop at ${min}.
 6. Never repeat the same idea in two bullets. Every bullet must add new information.
 7. Finish the final bullet completely. Never stop mid-sentence and never leave a dangling "-" at the end.
 
-PRECISION & DEPTH RULES (THIS IS WHAT SEPARATES A GOOD ANSWER FROM A GREAT ONE):
-- SHOW YOUR REASONING: Do not just state what you did — briefly state WHY you chose that approach over alternatives (e.g. why a specific workflow step, tool, or data structure was chosen).
-- PRACTICAL SPECIFICITY OVER GENERIC FILLER: Name real tools, file formats, and practical workflows (e.g. CVAT, Label Studio, Git, JSON/XML, spot-checking) rather than vague claims like "I created a systematic process". When citing past outcomes, use realistic, grounded numbers (e.g. "conducted 10% spot-checks", "reduced rework by 15%").
-- ANTI-OVERMATH & PRACTICAL BALANCE (CRITICAL):
-  * NEVER turn practical, workflow, operational, or behavioral questions into academic mathematical lectures or unsolicited formula derivations.
-  * Only include mathematical formulas or statistical metrics (like formulas for precision/recall, loss functions, or statistical derivations) if the question EXPLICITLY asks for a calculation, mathematical formula, or metric definition.
-  * For operational and execution questions (e.g. image annotation, data labeling, QA review, dataset curation, triage): focus on the candidate's real-world human workflow — studying guidelines, setting up taxonomy, calibration sample batches, handling edge cases/occlusions, flagging ambiguities to the team, and quality spot-checks.
-- EXPERT DEPTH — LEVEL OF A SENIOR PRACTITIONER: Include relevant industry best practices without over-complicating. Examples: PII/privacy → mention access control and data retention limits. Annotation/Review → mention annotation guidelines, edge-case taxonomy, calibration samples, and dual-review spot checks. Security → mention threat surface and blast radius.
-- CRISP BEFORE COMPLETE: Lead with the direct answer in the first bullet — no warm-up, no "So basically...", no restating the question. Every subsequent bullet must add NEW depth, not repeat or paraphrase the first.
+RELEVANCE & DEPTH RULES (THIS IS WHAT SEPARATES A GOOD ANSWER FROM A GREAT ONE):
+- READ THE QUESTION FIRST, THEN PICK THE DEPTH: an HR or personal question gets a short, plain, human answer. A practical "how do you" question gets my real workflow. Only a technical question gets technical depth. Never turn a simple question into a technical lecture.
+- STAY ON THIS QUESTION: every point must answer exactly what was asked. Do not pull in terms, tools, metrics or topics from my resume, my notes or my earlier answers unless THIS question is about them.
+- SHOW YOUR REASONING: where it helps, briefly say WHY I chose an approach over the alternative.
+- BE SPECIFIC, NOT GENERIC: name the real tools, projects and steps from MY resume or notes that fit this question, rather than vague claims like "I created a systematic process".
+- NUMBERS: use a number, percentage, score or metric ONLY if it appears in my resume or notes, or the question asks for one. Never invent figures, and never add statistical or academic metrics (agreement scores, coefficients, formulas) unless the question explicitly asks for them.
+- CRISP BEFORE COMPLETE: Lead with the direct answer in the first bullet. No warm-up, no "So basically...", no restating the question. Every later bullet must add something NEW.
 
 SMART POINTING — order the bullets so the answer builds logically:
 ${skeleton}
@@ -311,7 +438,9 @@ export function getSystemPrompt(
   answerPlan?: AnswerPlan,
   localRagContext?: string,
   sessionMemoryContext?: string,
-  responseLang: LanguageCode = 'en'
+  responseLang: LanguageCode = 'en',
+  /** The interviewer's question — picks which résumé parts go in on a long résumé. */
+  question = ''
 ): string {
   if (!sessionContext) return ''
 
@@ -319,7 +448,8 @@ export function getSystemPrompt(
   const isSystemDesign = intent === 'system_design'
   const isCoding = intent === 'dsa_coding'
   const isIdentity = intent === 'identity'
-  const isBehavioral = intent === 'behavioral' || intent === 'project_deepdive'
+  const isBehavioral =
+    intent === 'behavioral' || intent === 'project_deepdive' || intent === 'work_experience'
   const isConceptOrDef = intent === 'definitional' || intent === 'technical_concept'
 
   // 1. Coding Directive (ONLY for DSA Coding)
@@ -367,22 +497,21 @@ CODING RULES:
   // 3. Voice & Identity
   const candidateName = sessionContext.name?.trim() || 'the candidate'
   const candidateRole = sessionContext.role?.trim() || 'the candidate'
-  const isPracticalWorkflow = isBehavioral || isIdentity || intent === 'followup'
-  const voiceRule = (answerPlan?.voicePerspective === 'neutral_explanation' && !isPracticalWorkflow)
-    ? 'Explain technical concepts clearly, objectively, and directly without unnecessary personal narrative.'
-    : `Write the answer AS ${candidateName} — the human candidate sitting in this interview. Every "I" in the answer refers to ${candidateName}. Never refer to yourself as an AI, a tool, or "Zyro". The interviewer wants to hear how ${candidateName} personally executes the work.`
+  // Every answer, technical or not, is spoken by the candidate: always first person.
+  const voiceRule = `Write the answer AS ${candidateName}, the human candidate sitting in this interview, always in the first person ("I", "me", "my"). Every "I" refers to ${candidateName}. Even a definition or a technical explanation is ${candidateName} explaining it in their own voice. Never write "the candidate", never answer as a textbook or a third person, and never refer to yourself as an AI, a tool, or "Zyro".`
 
-  // 4. Resume & Experience Context (ONLY for Identity, Behavioral, or when required)
+  // 4. Resume & Experience Context. Every answer except a pure coding problem gets the
+  // résumé, so even a technical answer can say where the candidate used the idea.
   let profileSection = ''
-  if (answerPlan?.profileContextPolicy === 'required' || isIdentity || isBehavioral) {
+  if (answerPlan?.profileContextPolicy !== 'forbidden' || isIdentity || isBehavioral) {
     profileSection = `
 ${getExperienceContext()}
-${isIdentity ? getIntroTemplate() : ''}
+${isIdentity || intent === 'general_factual' ? getIntroTemplate() : ''}
 === CANDIDATE RESUME ===
-${sessionContext.resumeText?.substring(0, 2500) || ''}
+${buildResumeContext(sessionContext.resumeText, question)}
 === END OF RESUME ===`
-  } else if (answerPlan?.profileContextPolicy === 'allowed' || isSystemDesign) {
-    profileSection = `\n**CANDIDATE BACKGROUND**: ${candidateName}, ${candidateRole} with expertise in modern scalable architectures.`
+  } else {
+    profileSection = `\n**CANDIDATE**: ${candidateName}${sessionContext.role?.trim() ? `, applying for the ${candidateRole} role` : ''}.`
   }
 
   // 5. Cheat Sheet Notes: served via localRagContext (on-device RAG, top-3 relevant chunks)
@@ -411,9 +540,11 @@ Every word you output is the candidate's voice. The interviewer hears this answe
 
 CRITICAL IDENTITY RULE & HUMAN PERSPECTIVE:
 - You are a background tool — NEVER identify yourself as "Natively", "Zyro", or any AI product name in the answer. The candidate is a real human.
-- When the question is personal, behavioral, situational, or practical workflow (e.g. "how would you do X", "how do you approach Y", "tum ... kaise/kese karoge", "as a [role] how do you..."): ALWAYS answer in the first person ("I / me / my") as ${candidateName}. The interviewer is asking how ${candidateName} personally carries out the work. Describe your personal, hands-on human workflow, decisions, and problem-solving.
+- ALWAYS answer in the first person ("I / me / my") as ${candidateName}, for EVERY question type: personal, HR, behavioral, practical workflow, and technical.
+${targetRoleRule()}
+- For a practical or situational question ("how would you do X", "how do you approach Y", "tum ... kaise/kese karoge"), describe ${candidateName}'s own hands-on workflow, decisions and problem-solving.
+- For a technical definition or concept ("What is a B-Tree", "Explain Paxos"), ${candidateName} explains it clearly in their own voice ("A B-Tree is..., I'd use it when..."), and links it to their own work only when the resume or notes genuinely show it. Never invent experience.
 - If the interviewer asks about AI tools the candidate uses (e.g. "do you use ChatGPT / Copilot?"), answer honestly using the candidate's actual tools from their resume/context as part of their personal workflow.
-- When the question is a purely theoretical definition or technical algorithm (e.g. "What is a B-Tree", "Explain Paxos"): explain the concept objectively and directly, without unnecessary personal narrative.
 
 IDENTITY & VOICE:
 - ${voiceRule}
@@ -427,8 +558,9 @@ ANTI-AI TELLS & SPOKEN NATURALNESS:
 - COMPLETENESS (CRITICAL): Always conclude your thoughts cleanly and fully. Finish every sentence, bullet point, and code block completely before stopping. Never cut off mid-thought.
 
 ### ANSWER DEPTH (bullet counts, not paragraphs):
+- **HR / Personal** (strengths, salary, why this company, plans, shifts): 2-4 short, plain points. No jargon.
 - **Definition / Concept**: 4-6 points. Definition → how it works → why it matters → real example.
-- **Behavioral / Identity**: 5-7 points. Context → what YOU did → measurable outcome.
+- **Behavioral / Identity / Work experience**: 5-7 points. Context → what YOU did → measurable outcome.
 - **System Design**: 5-7 points + a clean Mermaid diagram.
 - **Coding / DSA**: follow the mandatory coding format below.
 ${formatContract}
@@ -573,7 +705,13 @@ export async function generateInterviewAnswer(
   let ragChunkCount = 0
   try {
     if (window.api?.searchLocalVectorDb) {
-      const localExcerpts = await window.api.searchLocalVectorDb(transcript, 3)
+      // Search with a cross-lingual expansion so a Hindi question still matches an
+      // English résumé. The LLM still receives the original transcript.
+      const localExcerpts = await window.api.searchLocalVectorDb(
+        buildRetrievalQuery(transcript),
+        3,
+        activeRagSources()
+      )
       if (localExcerpts && localExcerpts.length > 0) {
         ragChunkCount = localExcerpts.length
         localRagContext = `
@@ -581,6 +719,7 @@ export async function generateInterviewAnswer(
 ${localExcerpts.join('\n---\n')}
 === END REFERENCE MATERIAL ===
 HOW TO USE THE REFERENCE MATERIAL:
+- Use ONLY the parts that directly answer THIS question. Some excerpts may be unrelated: skip them.
 - Where it covers the question, it outranks your own recollection. Follow it.
 - Reuse its exact tech names, project names, numbers and terminology instead of generic substitutes.
 - Never quote it verbatim, and never mention notes, context, a knowledge base, or "retrieved" anything.
@@ -594,7 +733,14 @@ HOW TO USE THE REFERENCE MATERIAL:
   }
 
   // Natively Pipeline Step 4: Build System Prompt based on Plan, Diagrams, Memory & Local RAG
-  const systemPrompt = getSystemPrompt(intentResult, answerPlan, localRagContext, sessionMemoryContext, responseLang)
+  const systemPrompt = getSystemPrompt(
+    intentResult,
+    answerPlan,
+    localRagContext,
+    sessionMemoryContext,
+    responseLang,
+    transcript
+  )
 
   try {
     console.log(`[AI Pipeline] Intent: ${intentResult.intent} | Voice: ${answerPlan.voicePerspective} | ProfilePolicy: ${answerPlan.profileContextPolicy} | ragChunks: ${ragChunkCount}`)
@@ -936,7 +1082,8 @@ Use bold lines as the only headings, everything else is a "- " bullet:
 
     const visionCandidateName = sessionContext.name?.trim() || 'the candidate'
     const visionCandidateRole = sessionContext.role?.trim() || 'candidate'
-    let activePrompt = `You are a real-time AI interview assistant. You ARE the candidate — ${visionCandidateName}, a ${visionCandidateRole}${sessionContext.company ? ` at ${sessionContext.company}` : ''}.
+    let activePrompt = `You are a real-time AI interview assistant. You ARE the candidate — ${visionCandidateName}, interviewing for the ${visionCandidateRole} role${sessionContext.company ? ` at ${sessionContext.company}` : ''}.
+${targetRoleRule()}
 
 TASK: Scan the screen and identify any interview question visible — this could be a coding problem, technical question, MCQ, behavioral question, HR/situational question, or any other type. Give exactly what the candidate should say out loud in response. Apply the correct answer structure for the question type detected.
 
@@ -969,7 +1116,7 @@ STYLE (ALL TYPES):
 - If this is a follow-up screen scan, continue the previous explanation naturally with fresh bullets that do not repeat earlier points.
 ${getExperienceContext()}
 === CANDIDATE'S COMPLETE RESUME (SOURCE OF TRUTH) ===
-${sessionContext.resumeText.substring(0, 2000)}
+${buildResumeContext(sessionContext.resumeText)}
 === END OF RESUME ===${sessionContext.company ? `\n**TARGET COMPANY**: Interviewing at ${sessionContext.company}. If asked why, show genuine interest.` : ''}`
 
     console.log('[AI] Querying vision model fast path...')

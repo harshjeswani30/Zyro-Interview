@@ -23,6 +23,8 @@ type Page = 'login' | 'setup' | 'mic-test' | 'overlay' | 'loading'
 function App(): React.ReactElement {
   const [page, setPage] = useState<Page>('loading')
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null)
+  const [startBlockedReason, setStartBlockedReason] = useState<string | null>(null)
+  const clearStartBlocked = useCallback((): void => setStartBlockedReason(null), [])
   // Holds the sessionData that SetupPage built, passed through mic-test to startInterview
   const pendingSessionDataRef = useRef<any>(null)
 
@@ -161,10 +163,11 @@ function App(): React.ReactElement {
   const handleProceedFromMicTest = useCallback((): void => {
     const sessionData = pendingSessionDataRef.current
     if (!sessionData) return
-    window.api.startInterview(sessionData).then((res: { allowed: boolean } | null) => {
+    window.api.startInterview(sessionData).then((res: { allowed: boolean; reason?: string } | null) => {
       if (res && !res.allowed) {
-        // Balance check failed (e.g. trial ended between form fill and mic test)
-        // Go back to setup so the paywall can show.
+        // Refused (trial ended, Own Account lapsed, Unlimited in use elsewhere…).
+        // Go back to setup, which shows the matching explanation.
+        setStartBlockedReason(res.reason ?? 'insufficient_balance')
         setPage('setup')
       }
       // On success: the main process opens the overlay BrowserWindow automatically.
@@ -201,7 +204,13 @@ function App(): React.ReactElement {
   )
   return (
     <AppShell>
-      <SetupPage userProfile={userProfile} onLogout={handleLogout} onGoToMicTest={handleGoToMicTest} />
+      <SetupPage
+        userProfile={userProfile}
+        onLogout={handleLogout}
+        onGoToMicTest={handleGoToMicTest}
+        startBlockedReason={startBlockedReason}
+        onStartBlockedHandled={clearStartBlocked}
+      />
     </AppShell>
   )
 }

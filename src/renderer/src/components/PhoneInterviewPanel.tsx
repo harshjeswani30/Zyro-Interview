@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { X, ChevronDown } from 'lucide-react'
 import { buildLanguageDirective, detectUtteranceLanguage } from '../services/pipeline/languagePolicy'
+import { buildRetrievalQuery } from '../services/pipeline/retrievalQuery'
 import './PhoneInterviewPanel.css'
 
 
@@ -267,7 +268,7 @@ export default function PhoneInterviewPanel({
       let finalAnswer = ''
       let isRagSuccessful = false
 
-      const localExcerpts = await window.api.searchLocalVectorDb(block.question, 3)
+      const localExcerpts = await window.api.searchLocalVectorDb(buildRetrievalQuery(block.question), 3)
       if (localExcerpts && localExcerpts.length > 0) {
         const ragContext = localExcerpts.join('\n\n')
         const ragPrompt = `You are a real-time interview answer assistant.

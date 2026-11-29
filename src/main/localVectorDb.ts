@@ -4,23 +4,38 @@ import electron from 'electron'
 import * as fs from 'fs'
 import * as path from 'path'
 import { selectRelevantChunks } from './vectorRelevance'
+import { EMBED_MODEL, semanticEmbedder, type SemanticEmbedder } from './semanticEmbedder'
 
 export interface VectorChunk {
   id: string
   text: string
   source: string
   embedding: number[]
+  /** On-device multilingual embedding (see semanticEmbedder.ts); absent until computed. */
+  semantic?: number[]
 }
 
 interface VectorStoreData {
   chunks: VectorChunk[]
+  /** Model id the `semantic` vectors were made with; vectors of another model are dropped. */
+  semanticModel?: string
 }
 
-class LocalVectorDb {
+const STOP_TOKENS = ['the', 'and', 'for', 'with', 'what', 'how', 'kya', 'hai', 'aap', 'kaise', 'hota', 'hoti', 'mein', 'karo', 'tell', 'about']
+
+/** Semantic mode: a chunk travels with the best hit only if it scores >= 90% of it. */
+const SEMANTIC_RATIO = 0.9
+/** Semantic mode: weight of the keyword-overlap boost (exact names / tech terms). */
+const SEMANTIC_KEYWORD_WEIGHT = 0.5 / 3
+const EMBED_BATCH = 16
+
+export class LocalVectorDb {
   private filePath: string
   private data: VectorStoreData = { chunks: [] }
+  private embedding = false
+  private embedAgain = false
 
-  constructor() {
+  constructor(private readonly embedder: Pick<SemanticEmbedder, 'ready' | 'embed'> = semanticEmbedder) {
     const app = electron?.app
     const userDataPath = app?.getPath ? app.getPath('userData') : process.cwd()
     this.filePath = path.join(userDataPath, 'zyro_local_vectors.json')
@@ -39,6 +54,10 @@ class LocalVectorDb {
           console.log('[LocalVectorDb] Detected old 128-dim embeddings. Clearing for 256-dim upgrade...')
           this.data = { chunks: [] }
           this.save()
+        }
+        if (this.data.semanticModel !== EMBED_MODEL.id) {
+          for (const c of this.data.chunks || []) delete c.semantic
+          this.data.semanticModel = EMBED_MODEL.id
         }
       }
     } catch (err) {
@@ -128,39 +147,95 @@ class LocalVectorDb {
 
     this.save()
     console.log(`[LocalVectorDb] Indexed ${count} chunks for source "${source}". Total store size: ${this.data.chunks.length}`)
+    void this.embedPending()
     return count
   }
 
-  // Hybrid Search: Cosine Similarity + Keyword/Term Overlap Boost
-  public search(query: string, topK: number = 3): string[] {
-    if (!query || !query.trim() || this.data.chunks.length === 0) return []
+  /**
+   * Compute semantic vectors for every chunk that lacks one (new uploads, and the
+   * whole existing store the first time the model becomes available). Runs in the
+   * background; search keeps using the hash path until the searched pool is covered.
+   */
+  public async embedPending(): Promise<void> {
+    if (!this.embedder.ready) return
+    if (this.embedding) {
+      this.embedAgain = true
+      return
+    }
+    this.embedding = true
+    try {
+      do {
+        this.embedAgain = false
+        const pending = this.data.chunks.filter((c) => !c.semantic)
+        for (let i = 0; i < pending.length; i += EMBED_BATCH) {
+          const batch = pending.slice(i, i + EMBED_BATCH)
+          const vecs = await this.embedder.embed(batch.map((c) => c.text), 'passage')
+          // A chunk may have been cleared/replaced while we were embedding.
+          batch.forEach((c, k) => {
+            if (this.data.chunks.includes(c)) c.semantic = vecs[k]
+          })
+        }
+        if (pending.length) {
+          this.data.semanticModel = EMBED_MODEL.id
+          this.save()
+          console.log(`[LocalVectorDb] Semantic vectors computed for ${pending.length} chunks.`)
+        }
+      } while (this.embedAgain)
+    } catch (err) {
+      console.error('[LocalVectorDb] Semantic embedding failed, hash search stays active:', err)
+    } finally {
+      this.embedding = false
+    }
+  }
 
-    const queryVec = this.generateLocalEmbedding(query)
+  private keywordBoost(queryTokens: string[], chunkText: string): number {
+    const chunkLower = chunkText.toLowerCase()
+    let boost = 0
+    for (const token of queryTokens) {
+      if (chunkLower.includes(token)) boost += 0.3
+    }
+    return boost
+  }
+
+  // Hybrid search:
+  //   - semantic mode (on-device model ready AND every chunk in the pool embedded):
+  //     cosine of multilingual embeddings + a light keyword boost;
+  //   - otherwise the original hash embedding + keyword boost, unchanged.
+  public async search(query: string, topK: number = 3, sources?: string[]): Promise<string[]> {
+    if (!query || !query.trim() || this.data.chunks.length === 0) return []
+    const pool = sources ? this.data.chunks.filter((c) => sources.includes(c.source)) : this.data.chunks
+    if (pool.length === 0) return []
 
     // Extract query keywords (ignore very short stop tokens)
     const queryTokens = query
       .toLowerCase()
       .replace(/[^\w\s\u0900-\u097F]/g, ' ')
       .split(/\s+/)
-      .filter((t) => t.length > 2 && !['the', 'and', 'for', 'with', 'what', 'how', 'kya', 'hai', 'aap', 'kaise', 'hota', 'hoti', 'mein', 'karo', 'tell', 'about'].includes(t))
+      .filter((t) => t.length > 2 && !STOP_TOKENS.includes(t))
 
-    const scored = this.data.chunks.map((chunk) => {
+    if (this.embedder.ready && pool.every((c) => c.semantic)) {
+      try {
+        const [qv] = await this.embedder.embed([query], 'query')
+        const scored = pool.map((chunk) => {
+          const v = chunk.semantic!
+          let dot = 0
+          for (let i = 0; i < qv.length; i++) dot += qv[i] * v[i]
+          return { text: chunk.text, score: dot + SEMANTIC_KEYWORD_WEIGHT * this.keywordBoost(queryTokens, chunk.text) }
+        })
+        return selectRelevantChunks(scored, topK, { floor: 0, ratio: SEMANTIC_RATIO })
+      } catch (err) {
+        console.error('[LocalVectorDb] Semantic search failed, using hash search:', err)
+      }
+    }
+
+    const queryVec = this.generateLocalEmbedding(query)
+    const scored = pool.map((chunk) => {
       let dot = 0
       for (let i = 0; i < queryVec.length; i++) {
         dot += queryVec[i] * (chunk.embedding[i] || 0)
       }
-
       // Keyword boost for cross-lingual / tech terms matching
-      let keywordBoost = 0
-      const chunkLower = chunk.text.toLowerCase()
-      for (const token of queryTokens) {
-        if (chunkLower.includes(token)) {
-          keywordBoost += 0.3
-        }
-      }
-
-      const totalScore = dot + keywordBoost
-      return { text: chunk.text, score: totalScore }
+      return { text: chunk.text, score: dot + this.keywordBoost(queryTokens, chunk.text) }
     })
 
     return selectRelevantChunks(scored, topK)

@@ -38,7 +38,21 @@ export interface SessionClockInput {
     trialSecondsUsed: number
     /** Seconds elapsed in this session. */
     elapsedSeconds: number
+    /**
+     * Own Account session: answers come from the user's own ChatGPT/Claude/Gemini, so
+     * nothing is metered -- no credits, no trial time, no countdown.
+     */
+    ownAccount?: boolean
+    /**
+     * Unlimited plan expiry for a session that started on the plan. Such a session
+     * is unmetered for its whole length, even if the plan ends while it runs.
+     */
+    unlimitedUntil?: string | null
+    /** Injectable clock for tests. */
+    now?: Date
 }
+
+export type SessionClockMode = 'metered' | 'own_account' | 'unlimited'
 
 export interface SessionClock {
     /** False until a real balance is in. Nothing about time is trustworthy yet. */
@@ -49,6 +63,21 @@ export interface SessionClock {
     /** 0..1, for the timer tab's progress bar. */
     progress: number
     band: SessionTimeBand
+    /** True for Own Account and Unlimited sessions: there is no clock to show or enforce. */
+    unmetered: boolean
+    mode: SessionClockMode
+    /** Whole days left on the Unlimited plan (rounded up), 0 when not Unlimited or ended. */
+    unlimitedDaysLeft: number
+}
+
+const UNMETERED_BASE = {
+    balanceKnown: true,
+    isPremium: false,
+    remainingSeconds: Number.POSITIVE_INFINITY,
+    totalSeconds: Number.POSITIVE_INFINITY,
+    progress: 1,
+    band: 'ok' as SessionTimeBand,
+    unmetered: true
 }
 
 /** An unknown clock never raises an alarm. */
@@ -65,8 +94,21 @@ export function resolveSessionClock(input: SessionClockInput): SessionClock {
         sessionDeducted,
         sessionPayloadBalance,
         trialSecondsUsed,
-        elapsedSeconds
+        elapsedSeconds,
+        ownAccount,
+        unlimitedUntil,
+        now = new Date()
     } = input
+
+    if (ownAccount) {
+        return { ...UNMETERED_BASE, mode: 'own_account', unlimitedDaysLeft: 0 }
+    }
+
+    if (unlimitedUntil) {
+        const msLeft = new Date(unlimitedUntil).getTime() - now.getTime()
+        const unlimitedDaysLeft = Number.isFinite(msLeft) && msLeft > 0 ? Math.ceil(msLeft / 86_400_000) : 0
+        return { ...UNMETERED_BASE, mode: 'unlimited', unlimitedDaysLeft }
+    }
 
     // The fetched balance wins; the session payload fills in while the fetch is still
     // in flight. -1 from both means we genuinely do not know yet.
@@ -95,6 +137,9 @@ export function resolveSessionClock(input: SessionClockInput): SessionClock {
         remainingSeconds,
         totalSeconds,
         progress: balanceKnown ? Math.min(1, Math.max(0, remainingSeconds / totalSeconds)) : 1,
-        band: resolveTimeBand(remainingSeconds, balanceKnown)
+        band: resolveTimeBand(remainingSeconds, balanceKnown),
+        unmetered: false,
+        mode: 'metered',
+        unlimitedDaysLeft: 0
     }
 }

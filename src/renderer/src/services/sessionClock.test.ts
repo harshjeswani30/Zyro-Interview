@@ -135,3 +135,64 @@ describe('resolveTimeBand', () => {
         expect(resolveTimeBand(1, false)).toBe('ok')
     })
 })
+
+describe('resolveSessionClock -- Own Account sessions', () => {
+    // Own Account answers come from the user's own ChatGPT/Claude/Gemini, so the
+    // session is not metered: no countdown, no warnings, whatever the balance says.
+    it('never counts down, even with no credits and the trial spent', () => {
+        const clock = resolveSessionClock({
+            ...base,
+            ownAccount: true,
+            sessionBalance: 0,
+            trialSecondsUsed: TRIAL_LIMIT_SEC,
+            elapsedSeconds: 5 * 3600
+        })
+        expect(clock.unmetered).toBe(true)
+        expect(clock.balanceKnown).toBe(true)
+        expect(clock.band).toBe('ok')
+        expect(clock.progress).toBe(1)
+    })
+
+    it('does not depend on the balance fetch having landed', () => {
+        const clock = resolveSessionClock({ ...base, ownAccount: true })
+        expect(clock.unmetered).toBe(true)
+        expect(clock.band).toBe('ok')
+    })
+
+    it('gateway sessions stay metered', () => {
+        const clock = resolveSessionClock({ ...base, sessionBalance: 1, elapsedSeconds: 3500 })
+        expect(clock.unmetered).toBe(false)
+        expect(clock.band).toBe('crit')
+    })
+})
+
+describe('resolveSessionClock -- Unlimited plan', () => {
+    const now = new Date('2026-11-28T10:00:00.000Z')
+    const inDays = (d: number): string => new Date(now.getTime() + d * 86_400_000).toISOString()
+
+    it('is unmetered with the days left on the plan, whatever the credits say', () => {
+        const clock = resolveSessionClock({
+            ...base,
+            sessionBalance: 0,
+            trialSecondsUsed: TRIAL_LIMIT_SEC,
+            elapsedSeconds: 3 * 3600,
+            unlimitedUntil: inDays(12.5),
+            now
+        })
+        expect(clock.unmetered).toBe(true)
+        expect(clock.mode).toBe('unlimited')
+        expect(clock.unlimitedDaysLeft).toBe(13)
+        expect(clock.band).toBe('ok')
+    })
+
+    it('stays unmetered when the plan runs out mid-session (sessions it started may finish)', () => {
+        const clock = resolveSessionClock({ ...base, sessionBalance: 0, unlimitedUntil: inDays(-0.01), now })
+        expect(clock.unmetered).toBe(true)
+        expect(clock.unlimitedDaysLeft).toBe(0)
+    })
+
+    it('reports the mode for the other kinds of session', () => {
+        expect(resolveSessionClock({ ...base, ownAccount: true }).mode).toBe('own_account')
+        expect(resolveSessionClock({ ...base, sessionBalance: 2 }).mode).toBe('metered')
+    })
+})

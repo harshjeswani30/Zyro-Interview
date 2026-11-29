@@ -50,6 +50,8 @@ describe('renderMemoryBlock', () => {
     expect(out).toContain('A closure captures its lexical scope.')
     expect(out).not.toContain('filler filler filler filler')
     expect(out).toContain('=== END SESSION MEMORY ===')
+    // a term from one answer must not leak into every later answer
+    expect(out).toContain('Do NOT repeat earlier points')
   })
 
   it('caps the block and drops the oldest turns first', () => {

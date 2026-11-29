@@ -46,6 +46,10 @@ interface SessionData {
   activeKbId?: string
   sessionStartedFromSchedule?: boolean
   hasHold?: boolean
+  /** Own Account sessions answer through the user's own AI accounts and are not metered. */
+  aiSource?: 'gateway' | 'own_account'
+  /** Set by main for sessions started on an active Unlimited plan: unmetered for the whole session. */
+  unlimited_expires_at?: string | null
 }
 
 interface Api {
@@ -132,6 +136,7 @@ interface Api {
   setBounds: (bounds: { x: number; y: number; width: number; height: number }) => void
   getBounds: () => Promise<{ x: number; y: number; width: number; height: number }>
   setIgnoreMouseEvents: (ignore: boolean, options?: { forward: boolean }) => void
+  setOverlayInputFocus: (enabled: boolean) => Promise<boolean>
   setZoom: (level: number) => void
   setOverlaySize: (width: number, height: number) => void
   toggleScreenProtection: (enabled?: boolean) => void
@@ -176,7 +181,12 @@ interface Api {
   kbSave: (args: { title: string; content: string }) => Promise<{ data: { id: string; title: string; created_at: string } | null; error: string | null }>
   kbDelete: (kbId: string) => Promise<{ error: string | null }>
   indexLocalContent: (source: string, content: string) => Promise<number>
-  searchLocalVectorDb: (query: string, topK?: number) => Promise<string[]>
+  searchLocalVectorDb: (query: string, topK?: number, sources?: string[]) => Promise<string[]>
+  clearLocalContent: (source: string) => Promise<void>
+  /** Whole-résumé extraction via Gemini 3.5 Flash-Lite (gateway /gateway/resume-refine). */
+  refineResume: (
+    resumeText: string
+  ) => Promise<{ status: 'ok' | 'unsupported' | 'error'; text?: string; truncated?: boolean; provider?: string; error?: string }>
 
   onSttReady: (cb: (data: { transcript: string; isFinal: boolean }) => void) => void
   onSttError: (cb: (data: { message: string }) => void) => void
@@ -186,6 +196,9 @@ interface Api {
   onToggleListening: (cb: () => void) => () => void
   onSetAutoAnswer: (cb: (enabled: boolean) => void) => () => void
   onTriggerScreenScan: (cb: () => void) => () => void
+  onToggleAutoAnswer: (cb: () => void) => () => void
+  onToggleMinimize: (cb: () => void) => () => void
+  onClearTranscript: (cb: () => void) => () => void
   onInitSession: (cb: (data: SessionData) => void) => () => void
   onUpdateAvailable: (cb: (info: any) => void) => () => void
   onUpdateProgress: (cb: (progress: any) => void) => () => void

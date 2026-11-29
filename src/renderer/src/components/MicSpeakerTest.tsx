@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { AnimatePresence, motion } from 'framer-motion'
 import {
   Mic,
   Volume2,
@@ -9,14 +10,18 @@ import {
   ArrowRight,
   ChevronDown,
   Check,
-  Sparkles,
-  Activity,
-  Radio,
-  Sliders,
-  Zap
+  Loader2,
+  RotateCcw,
+  AudioLines,
+  Minus,
+  X
 } from 'lucide-react'
-import Tooltip from './Tooltip'
-import TeleprompterText from './TeleprompterText'
+import '../assets/micTest.css'
+import {
+  browserAudioContext,
+  createCountdownTicker,
+  type CountdownTicker
+} from '../services/countdownTicker'
 
 interface MicSpeakerTestProps {
   onProceed: () => void
@@ -149,7 +154,10 @@ export default function MicSpeakerTest({ onProceed }: MicSpeakerTestProps): Reac
       const stream = await navigator.mediaDevices.getUserMedia(constraints)
       streamRef.current = stream
 
-      const audioCtx = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)()
+      const audioCtx = new (
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+      )()
       audioContextRef.current = audioCtx
 
       const analyser = audioCtx.createAnalyser()
@@ -227,7 +235,10 @@ export default function MicSpeakerTest({ onProceed }: MicSpeakerTestProps): Reac
     setSpeakerProgress(0)
 
     try {
-      const audioCtx = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)()
+      const audioCtx = new (
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+      )()
       const masterGain = audioCtx.createGain()
       masterGain.gain.setValueAtTime(Math.max(0.05, speakerVolume * 0.45), audioCtx.currentTime)
       masterGain.connect(audioCtx.destination)
@@ -288,24 +299,22 @@ export default function MicSpeakerTest({ onProceed }: MicSpeakerTestProps): Reac
     }
   }, [isPlayingTone, speakerVolume])
 
-  // Play audio tick sound for reel countdown
-  const playReelTick = useCallback((pitch: number) => {
-    try {
-      const ctx = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)()
-      const osc = ctx.createOscillator()
-      const gain = ctx.createGain()
-      osc.type = 'sine'
-      osc.frequency.setValueAtTime(pitch, ctx.currentTime)
-      gain.gain.setValueAtTime(0.15, ctx.currentTime)
-      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.08)
-      osc.connect(gain)
-      gain.connect(ctx.destination)
-      osc.start()
-      osc.stop(ctx.currentTime + 0.08)
-    } catch {
-      // Ignored
+  // Countdown beeps: ONE shared audio context (see countdownTicker.ts for why a
+  // fresh context per beep left some counts silent).
+  const [ticker] = useState<CountdownTicker>(() => createCountdownTicker(browserAudioContext))
+
+  // Open the output stream as soon as the first check passes, so the device is
+  // awake well before "3" — headsets clip the start of a freshly opened stream.
+  useEffect(() => {
+    if (micTested || speakerTested) ticker.warm()
+  }, [micTested, speakerTested, ticker])
+
+  // Release the device on unmount, after the final "go" beep has finished.
+  useEffect(() => {
+    return () => {
+      setTimeout(() => ticker.close(), 600)
     }
-  }, [])
+  }, [ticker])
 
   // Auto-start cinematic countdown when both tests pass
   const bothReady = micTested && speakerTested
@@ -321,17 +330,17 @@ export default function MicSpeakerTest({ onProceed }: MicSpeakerTestProps): Reac
     if (countdown === null || isPaused) return
 
     if (countdown > 0) {
-      playReelTick(countdown === 1 ? 880 : 440)
+      ticker.tick(countdown === 1 ? 880 : 440)
       const timer = setTimeout(() => {
         setCountdown((prev) => (prev !== null ? prev - 1 : null))
       }, 1000)
       return () => clearTimeout(timer)
     } else if (countdown === 0) {
-      playReelTick(1200)
+      ticker.tick(1200, true)
       onProceed()
     }
     return undefined
-  }, [countdown, isPaused, onProceed, playReelTick])
+  }, [countdown, isPaused, onProceed, ticker])
 
   // Device label helper
   const currentDeviceLabel =
@@ -345,981 +354,388 @@ export default function MicSpeakerTest({ onProceed }: MicSpeakerTestProps): Reac
       ? `${Math.round(-54 + micLevel * 48)} dBFS`
       : '-∞ dBFS'
 
-  // Card background & border style: Elegant Purple and Light Purple combo
-  const cardPurpleStyle: React.CSSProperties = {
-    padding: '14px 16px',
-    borderRadius: 14,
-    background: 'linear-gradient(180deg, rgba(28, 20, 52, 0.6) 0%, rgba(16, 13, 30, 0.75) 100%)',
-    border: '1px solid rgba(139, 92, 246, 0.22)',
-    boxShadow: '0 8px 24px rgba(0, 0, 0, 0.3), 0 0 20px rgba(139, 92, 246, 0.08)',
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 10,
-    transition: 'border-color 0.25s ease, box-shadow 0.25s ease'
-  }
+  const micLive = isCheckingMic
+  const spkLive = isPlayingTone
+  const promptWords = PROMPT_PHRASE.split(' ')
+  // Karaoke cursor: which word the 3.2s check has reached.
+  const wordCursor = Math.min(
+    promptWords.length,
+    Math.floor((checkProgress / 100) * promptWords.length)
+  )
+  const micPct = micTested ? 100 : checkProgress
+  const spkPct = speakerTested ? 100 : speakerProgress
+
+  const barHeight = (bar: number, live: boolean, ok: boolean): number =>
+    ok ? 6 : live ? Math.max(4, Math.round(bar * 58)) : 4
 
   return (
-    <div className="setup-page relative overflow-hidden">
-      {/* Background Ambient Glow & Dot-Grid Texture matching Zyro Setup */}
-      <div className="absolute inset-0 z-0 pointer-events-none overflow-hidden">
-        <div className="absolute top-1/4 left-1/4 w-[600px] h-[600px] bg-purple-600/10 rounded-full blur-[120px] mix-blend-screen animate-pulse-glow" />
-        <div className="absolute bottom-1/4 right-1/4 w-[500px] h-[500px] bg-indigo-600/10 rounded-full blur-[100px] mix-blend-screen animate-pulse-glow" style={{ animationDelay: '2s' }} />
-        <div
-          className="absolute inset-0"
-          style={{
-            backgroundImage: `url('data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjAiIGhlaWdodD0iMjAiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PGNpcmNsZSBjeD0iMSIgY3k9IjEiIHI9IjEiIGZpbGw9InJnYmEoMjU1LDI1NSwyNTUsMC4wMykiLz48L3N2Zz4=')`,
-            maskImage: 'radial-gradient(ellipse at center, black 40%, transparent 100%)',
-            WebkitMaskImage: 'radial-gradient(ellipse at center, black 40%, transparent 100%)'
-          }}
-        />
-      </div>
-
-      <div className="setup-container relative z-10" style={{ width: '100%', height: '100vh', display: 'flex' }}>
-        <section className="setup-main-content" style={{ width: '100%', flex: 1, display: 'flex', flexDirection: 'column' }}>
-          
-          {/* ── Top Header Bar (Native Zyro Header without pre-flight badge) ── */}
-          <header className="step-header-refined">
-            <div className="shr-left">
-              <h1 className="shr-title">
-                Audio Diagnostics
-              </h1>
-              <TeleprompterText
-                text={
-                  bothReady
-                    ? 'Microphone and speaker verified. Audio system is ready for the interview session.'
-                    : 'Verify your microphone input and audio output before launching the assistant.'
-                }
-              />
-            </div>
-
-            <div className="shr-right">
-              <Tooltip content="Minimize" position="bottom-left">
-                <button className="ov-action-btn minimize no-drag" onClick={() => window.api.minimizeWindow()}>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                    <line x1="5" y1="12" x2="19" y2="12" />
-                  </svg>
-                </button>
-              </Tooltip>
-              <Tooltip content="Close App" position="bottom-left">
-                <button className="ov-action-btn close no-drag" onClick={() => window.api.quitApp()}>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M18 6 6 18M6 6l12 12" />
-                  </svg>
-                </button>
-              </Tooltip>
-            </div>
-          </header>
-
-          {/* ── Main Scrollable Body with 2-Column Equal Grid ── */}
-          <div
-            className="content-scrollable"
-            style={{
-              padding: '16px 24px',
-              display: 'flex',
-              flexDirection: 'column',
-              flex: 1,
-              justifyContent: 'center',
-              boxSizing: 'border-box',
-              minHeight: 0
-            }}
+    <div className="mt">
+      {/* ── Header (window drag area) ── */}
+      <header className="mt-head" style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}>
+        <div className="mt-brand">
+          <span className="mt-brand-ico">
+            <AudioLines size={20} />
+          </span>
+          <div style={{ minWidth: 0 }}>
+            <h1 className="mt-title">Audio check</h1>
+            <p className="mt-sub">
+              {bothReady
+                ? 'Microphone and speaker are working. Starting your interview…'
+                : 'Two quick checks so Zyro can hear the interviewer and you can hear Zyro.'}
+            </p>
+          </div>
+        </div>
+        <div className="mt-win">
+          <button
+            type="button"
+            title="Minimize"
+            aria-label="Minimize"
+            onClick={() => window.api.minimizeWindow()}
           >
-            <div
-              style={{
-                width: '100%',
-                display: 'grid',
-                gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-                gap: 16,
-                boxSizing: 'border-box'
-              }}
+            <Minus size={15} />
+          </button>
+          <button
+            type="button"
+            className="close"
+            title="Close app"
+            aria-label="Close app"
+            onClick={() => window.api.quitApp()}
+          >
+            <X size={15} />
+          </button>
+        </div>
+      </header>
+
+      <div className="mt-body">
+        {/* ═══ Microphone ═══ */}
+        <motion.section
+          className={`mt-card ${micLive ? 'is-live' : ''} ${micTested ? 'is-ok' : ''}`}
+          initial={{ opacity: 0, y: 14 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
+          aria-labelledby="mt-mic-h"
+        >
+          <div className="mt-card-head">
+            <div className="mt-card-id">
+              <span className="mt-ico">
+                {micLive && (
+                  <>
+                    <span className="ring" />
+                    <span className="ring" />
+                  </>
+                )}
+                {micTested ? <CheckCircle2 size={20} /> : <Mic size={20} />}
+              </span>
+              <div style={{ minWidth: 0 }}>
+                <div id="mt-mic-h" className="mt-card-title">
+                  Microphone
+                </div>
+                <div className="mt-card-sub">Make sure Zyro can hear you</div>
+              </div>
+            </div>
+            <span
+              className={`mt-chip ${micTested ? 'ok' : micLive ? 'live' : micFailed ? 'bad' : ''}`}
             >
-              {/* ══════════════════════════════════════════════════════
-                  CARD 1: VOCAL CALIBRATION DECK (INPUT // CH-01)
-                  Theme: Purple & Light Purple
-                 ══════════════════════════════════════════════════════ */}
-              <div className="final-check-card" style={cardPurpleStyle}>
-                
-                {/* Header Row: Purple & Light Purple Theme */}
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-                    <div
-                      style={{
-                        width: 32,
-                        height: 32,
-                        borderRadius: 10,
-                        background: 'rgba(139, 92, 246, 0.18)',
-                        border: '1px solid rgba(167, 139, 250, 0.35)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        flexShrink: 0
-                      }}
-                    >
-                      <Mic size={15} color="#c084fc" />
-                    </div>
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <span style={{ fontSize: 13, fontWeight: 700, color: '#ffffff', letterSpacing: '-0.2px' }}>
-                          Microphone
-                        </span>
-                        <span
-                          style={{
-                            fontSize: 9,
-                            fontWeight: 700,
-                            fontFamily: "'JetBrains Mono', monospace",
-                            color: '#d8b4fe',
-                            background: 'rgba(139, 92, 246, 0.22)',
-                            padding: '1px 5px',
-                            borderRadius: 4
+              <span className="dot" />
+              {micTested ? 'Verified' : micLive ? 'Listening' : micFailed ? 'Not heard' : 'Ready'}
+            </span>
+          </div>
+
+          {/* Device picker */}
+          <div className="mt-field" ref={micDropdownRef}>
+            <button
+              type="button"
+              className={`mt-select ${isMicDropdownOpen ? 'open' : ''}`}
+              aria-haspopup="listbox"
+              aria-expanded={isMicDropdownOpen}
+              onClick={() => setIsMicDropdownOpen((prev) => !prev)}
+            >
+              <Mic size={15} color="#b69cff" style={{ flexShrink: 0 }} />
+              <span className="label">{currentDeviceLabel}</span>
+              <ChevronDown size={16} className="chev" />
+            </button>
+            <AnimatePresence>
+              {isMicDropdownOpen && (
+                <motion.div
+                  className="mt-menu"
+                  role="listbox"
+                  initial={{ opacity: 0, y: -4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.15 }}
+                >
+                  {audioDevices.length > 0 ? (
+                    audioDevices.map((dev, idx) => {
+                      const isSelected =
+                        (dev.deviceId && dev.deviceId === selectedDeviceId) ||
+                        (!selectedDeviceId && idx === 0)
+                      return (
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={!!isSelected}
+                          key={dev.deviceId || idx}
+                          className={`mt-opt ${isSelected ? 'sel' : ''}`}
+                          onClick={() => {
+                            setSelectedDeviceId(dev.deviceId)
+                            setIsMicDropdownOpen(false)
+                            setMicTested(false)
+                            setMicFailed(false)
+                            stopMicStream()
                           }}
                         >
-                          CH-01
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 10, color: '#a78bfa', fontFamily: "'JetBrains Mono', monospace" }}>
-                        48 kHz • 16-Bit Mono
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 🟢 Status Pill: Turns green ONLY when verified */}
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      padding: '3px 8px',
-                      borderRadius: 20,
-                      background: micTested
-                        ? 'rgba(34, 197, 94, 0.16)'
-                        : isCheckingMic
-                          ? 'rgba(139, 92, 246, 0.22)'
-                          : 'rgba(139, 92, 246, 0.12)',
-                      border: `1px solid ${
-                        micTested
-                          ? 'rgba(34, 197, 94, 0.45)'
-                          : isCheckingMic
-                            ? 'rgba(192, 132, 252, 0.5)'
-                            : 'rgba(167, 139, 250, 0.25)'
-                      }`
-                    }}
-                  >
-                    <div
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: '50%',
-                        background: micTested ? '#22c55e' : isCheckingMic ? '#e879f9' : '#a78bfa',
-                        boxShadow: micTested
-                          ? '0 0 8px #22c55e'
-                          : isCheckingMic
-                            ? '0 0 8px #e879f9'
-                            : 'none'
-                      }}
-                    />
-                    <span
-                      style={{
-                        fontSize: 9.5,
-                        fontWeight: 700,
-                        fontFamily: "'JetBrains Mono', monospace",
-                        color: micTested ? '#4ade80' : isCheckingMic ? '#f0abfc' : '#c084fc'
-                      }}
-                    >
-                      {micTested ? 'VERIFIED' : isCheckingMic ? 'CAPTURING' : 'READY'}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Device Selector: Purple & Light Purple Trigger */}
-                <div
-                  ref={micDropdownRef}
-                  className="no-drag"
-                  style={{ position: 'relative', zIndex: isMicDropdownOpen ? 45 : 5, width: '100%' }}
-                >
-                  <div
-                    className={`custom-select-trigger ${isMicDropdownOpen ? 'active' : ''}`}
-                    onClick={() => setIsMicDropdownOpen((prev) => !prev)}
-                    style={{
-                      padding: '8px 12px',
-                      borderRadius: 10,
-                      background: 'rgba(30, 24, 56, 0.5)',
-                      border: '1px solid rgba(139, 92, 246, 0.25)'
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden', minWidth: 0, flex: 1 }}>
-                      <Radio size={13} color="#c084fc" style={{ flexShrink: 0 }} />
-                      <span
-                        style={{
-                          color: '#e2e8f0',
-                          fontWeight: 500,
-                          fontSize: 11.5,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          minWidth: 0,
-                          flex: 1
-                        }}
-                      >
-                        {currentDeviceLabel}
-                      </span>
-                    </div>
-
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        color: isMicDropdownOpen ? '#d8b4fe' : '#a78bfa',
-                        transform: isMicDropdownOpen ? 'rotate(180deg)' : 'rotate(0deg)',
-                        transition: 'transform 0.2s ease',
-                        flexShrink: 0,
-                        marginLeft: 6
-                      }}
-                    >
-                      <ChevronDown size={14} />
-                    </div>
-                  </div>
-
-                  {/* Flyout Menu (Native Zyro custom-select-menu) */}
-                  {isMicDropdownOpen && (
-                    <div className="custom-select-menu" style={{ maxHeight: 140 }}>
-                      {audioDevices.length > 0 ? (
-                        audioDevices.map((dev, idx) => {
-                          const isSelected =
-                            (dev.deviceId && dev.deviceId === selectedDeviceId) ||
-                            (!selectedDeviceId && idx === 0)
-                          return (
-                            <div
-                              key={dev.deviceId || idx}
-                              className={`custom-select-option ${isSelected ? 'selected' : ''}`}
-                              onClick={() => {
-                                setSelectedDeviceId(dev.deviceId)
-                                setIsMicDropdownOpen(false)
-                                setMicTested(false)
-                                setMicFailed(false)
-                                stopMicStream()
-                              }}
-                            >
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, overflow: 'hidden', minWidth: 0, flex: 1 }}>
-                                <Mic size={12} color={isSelected ? '#c084fc' : '#a78bfa'} style={{ flexShrink: 0 }} />
-                                <span
-                                  style={{
-                                    color: isSelected ? '#ffffff' : '#cbd5e1',
-                                    fontWeight: isSelected ? 600 : 400,
-                                    fontSize: 11,
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                    whiteSpace: 'nowrap',
-                                    minWidth: 0
-                                  }}
-                                >
-                                  {dev.label || `Microphone ${idx + 1}`}
-                                </span>
-                              </div>
-                              {isSelected && <Check size={12} color="#c084fc" style={{ flexShrink: 0 }} />}
-                            </div>
-                          )
-                        })
-                      ) : (
-                        <div style={{ padding: '6px 8px', fontSize: 11, color: '#a78bfa' }}>
-                          Default System Microphone
-                        </div>
-                      )}
+                          <Mic size={13} style={{ flexShrink: 0 }} />
+                          <span>{dev.label || `Microphone ${idx + 1}`}</span>
+                          {isSelected && <Check size={14} style={{ flexShrink: 0 }} />}
+                        </button>
+                      )
+                    })
+                  ) : (
+                    <div className="mt-opt">
+                      <span>Default system microphone</span>
                     </div>
                   )}
-                </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
 
-                {/* Equalizer Visualizer & Level Meter (Purple Theme, Calm Baseline When Verified) */}
-                <div
-                  style={{
-                    background: 'rgba(14, 11, 26, 0.6)',
-                    border: '1px solid rgba(139, 92, 246, 0.18)',
-                    borderRadius: 10,
-                    padding: '10px 12px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 8
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                      <Activity size={12} color="#c084fc" />
-                      <span style={{ fontSize: 9.5, fontWeight: 700, fontFamily: "'JetBrains Mono', monospace", color: '#a78bfa' }}>
-                        ACOUSTIC SPECTRUM
-                      </span>
-                    </div>
-                    <span
-                      style={{
-                        fontSize: 9.5,
-                        fontFamily: "'JetBrains Mono', monospace",
-                        fontWeight: 600,
-                        color: '#c084fc'
-                      }}
-                    >
-                      {micDecibels}
-                    </span>
-                  </div>
-
-                  {/* Equalizer Bars: Vibrant Purple and Light-Purple Gradient */}
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 3,
-                      height: 36
-                    }}
-                  >
-                    {micBars.map((bar, i) => {
-                      const isActive = isCheckingMic && micLevel > 0.02
-                      // Calm 4px resting baseline when verified (stays in purple theme)
-                      const barH = micTested ? 4 : isActive ? Math.max(3, Math.round(bar * 36)) : 3
-
-                      return (
-                        <div
-                          key={i}
-                          style={{
-                            flex: 1,
-                            height: `${barH}px`,
-                            borderRadius: 3,
-                            background: isActive
-                              ? 'linear-gradient(180deg, #e879f9 0%, #8b5cf6 100%)'
-                              : micTested
-                                ? 'rgba(167, 139, 250, 0.45)'
-                                : 'rgba(139, 92, 246, 0.15)',
-                            boxShadow: isActive && bar > 0.5 ? '0 0 8px rgba(168, 85, 247, 0.6)' : 'none',
-                            transition: isCheckingMic ? 'height 0.05s ease' : 'height 0.25s ease, background 0.25s'
-                          }}
-                        />
-                      )
-                    })}
-                  </div>
-
-                  {/* Progress Line: Purple & Light Purple */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                    <div
-                      style={{
-                        flex: 1,
-                        height: 3,
-                        borderRadius: 99,
-                        background: 'rgba(139, 92, 246, 0.15)',
-                        overflow: 'hidden'
-                      }}
-                    >
-                      <div
-                        style={{
-                          height: '100%',
-                          width: micTested ? '100%' : `${checkProgress}%`,
-                          borderRadius: 99,
-                          background: 'linear-gradient(90deg, #8b5cf6 0%, #c084fc 100%)',
-                          boxShadow: isCheckingMic ? '0 0 10px rgba(168, 85, 247, 0.7)' : 'none',
-                          transition: 'width 0.08s ease'
-                        }}
-                      />
-                    </div>
-                    <span
-                      style={{
-                        fontSize: 9,
-                        fontFamily: "'JetBrains Mono', monospace",
-                        fontWeight: 600,
-                        color: '#c084fc',
-                        width: 32,
-                        textAlign: 'right'
-                      }}
-                    >
-                      {micTested ? '100%' : `${checkProgress}%`}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Prompt Words Box: Purple Theme */}
-                <div
-                  style={{
-                    background: 'rgba(30, 22, 56, 0.4)',
-                    border: '1px solid rgba(139, 92, 246, 0.22)',
-                    borderRadius: 9,
-                    padding: '7px 11px',
-                    textAlign: 'center'
-                  }}
-                >
-                  <div
-                    style={{
-                      fontSize: 9.5,
-                      fontWeight: 700,
-                      textTransform: 'uppercase',
-                      letterSpacing: '0.07em',
-                      fontFamily: "'JetBrains Mono', monospace",
-                      color: isCheckingMic
-                        ? '#e879f9'
-                        : micTested
-                          ? '#4ade80'
-                          : micFailed
-                            ? '#f87171'
-                            : '#c084fc',
-                      marginBottom: 2
-                    }}
-                  >
-                    {isCheckingMic
-                      ? 'Speak aloud now (3s):'
-                      : micTested
-                        ? 'Voice confirmed ✓'
-                        : micFailed
-                          ? "Didn't hear you — click Check and speak:"
-                          : 'Say phrase aloud on Check:'}
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 500,
-                      color: '#e2e8f0',
-                      fontStyle: 'italic',
-                      lineHeight: 1.3
-                    }}
-                  >
-                    "{PROMPT_PHRASE}"
-                  </div>
-                </div>
-
-                {/* 🟢 Action Row: Verified message and check button turn GREEN when verified */}
-                <div
-                  className="no-drag"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    paddingTop: 2,
-                    WebkitAppRegion: 'no-drag'
-                  } as React.CSSProperties}
-                >
-                  <span style={{ fontSize: 11, color: '#a78bfa' }}>
-                    {micTested ? (
-                      <span style={{ color: '#4ade80', display: 'flex', alignItems: 'center', gap: 5, fontWeight: 600 }}>
-                        <CheckCircle2 size={13} color="#4ade80" /> Mic Verified
-                      </span>
-                    ) : isCheckingMic ? (
-                      <span style={{ color: '#e879f9', display: 'flex', alignItems: 'center', gap: 4 }}>
-                        <Zap size={11} /> Listening...
-                      </span>
-                    ) : micFailed ? (
-                      <span style={{ color: '#f87171', fontWeight: 600 }}>No voice detected — try again</span>
-                    ) : (
-                      'Click Check & speak'
-                    )}
-                  </span>
-
-                  <button
-                    onClick={startMicCheck}
-                    disabled={isCheckingMic}
-                    style={{
-                      background: micTested
-                        ? 'rgba(34, 197, 94, 0.16)'
-                        : isCheckingMic
-                          ? 'rgba(139, 92, 246, 0.25)'
-                          : 'linear-gradient(135deg, #8b5cf6 0%, #6d28d9 100%)',
-                      border: `1px solid ${
-                        micTested
-                          ? 'rgba(34, 197, 94, 0.45)'
-                          : isCheckingMic
-                            ? 'rgba(192, 132, 252, 0.5)'
-                            : 'rgba(167, 139, 250, 0.4)'
-                      }`,
-                      borderRadius: 8,
-                      padding: '6px 14px',
-                      color: micTested ? '#4ade80' : '#ffffff',
-                      fontSize: 11,
-                      fontWeight: 600,
-                      cursor: isCheckingMic ? 'not-allowed' : 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      boxShadow: micTested
-                        ? '0 0 12px rgba(34, 197, 94, 0.2)'
-                        : isCheckingMic
-                          ? 'none'
-                          : '0 0 16px rgba(139, 92, 246, 0.35)',
-                      transition: 'all 0.15s'
-                    }}
-                  >
-                    {isCheckingMic ? (
-                      <>
-                        <Sparkles size={12} className="animate-spin" />
-                        Listening...
-                      </>
-                    ) : micTested ? (
-                      <>
-                        <Check size={12} color="#4ade80" />
-                        Verified
-                      </>
-                    ) : (
-                      <>
-                        <Mic size={12} />
-                        {micFailed ? 'Retry' : 'Check'}
-                      </>
-                    )}
-                  </button>
-                </div>
+          {/* Live level */}
+          <div className="mt-viz">
+            <div className="mt-viz-top">
+              <span>Input level</span>
+              <span className="val">{micDecibels}</span>
+            </div>
+            <div
+              className={`mt-bars ${micLive ? 'live' : ''} ${micTested ? 'ok' : ''}`}
+              aria-hidden
+            >
+              {micBars.map((bar, i) => (
+                <i
+                  key={i}
+                  style={{ height: barHeight(bar, micLive && micLevel > 0.02, micTested) }}
+                />
+              ))}
+            </div>
+            <div className="mt-track">
+              <div className="bar">
+                <div className={`fill ${micTested ? 'ok' : ''}`} style={{ width: `${micPct}%` }} />
               </div>
-
-              {/* ══════════════════════════════════════════════════════
-                  CARD 2: ACOUSTIC MONITOR DECK (OUTPUT // CH-02)
-                  Theme: Purple & Light Purple
-                 ══════════════════════════════════════════════════════ */}
-              <div className="final-check-card" style={cardPurpleStyle}>
-                
-                {/* Header Row: Purple & Light Purple Theme */}
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-                    <div
-                      style={{
-                        width: 32,
-                        height: 32,
-                        borderRadius: 10,
-                        background: 'rgba(139, 92, 246, 0.18)',
-                        border: '1px solid rgba(167, 139, 250, 0.35)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        flexShrink: 0
-                      }}
-                    >
-                      <Headphones size={15} color="#c084fc" />
-                    </div>
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <span style={{ fontSize: 13, fontWeight: 700, color: '#ffffff', letterSpacing: '-0.2px' }}>
-                          Speaker & Sound
-                        </span>
-                        <span
-                          style={{
-                            fontSize: 9,
-                            fontWeight: 700,
-                            fontFamily: "'JetBrains Mono', monospace",
-                            color: '#d8b4fe',
-                            background: 'rgba(139, 92, 246, 0.22)',
-                            padding: '1px 5px',
-                            borderRadius: 4
-                          }}
-                        >
-                          CH-02
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 10, color: '#a78bfa', fontFamily: "'JetBrains Mono', monospace" }}>
-                        Stereo • 48 kHz PCM
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 🟢 Status Pill: Turns green ONLY when verified */}
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      padding: '3px 8px',
-                      borderRadius: 20,
-                      background: speakerTested
-                        ? 'rgba(34, 197, 94, 0.16)'
-                        : isPlayingTone
-                          ? 'rgba(139, 92, 246, 0.22)'
-                          : 'rgba(139, 92, 246, 0.12)',
-                      border: `1px solid ${
-                        speakerTested
-                          ? 'rgba(34, 197, 94, 0.45)'
-                          : isPlayingTone
-                            ? 'rgba(192, 132, 252, 0.5)'
-                            : 'rgba(167, 139, 250, 0.25)'
-                      }`
-                    }}
-                  >
-                    <div
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: '50%',
-                        background: speakerTested ? '#22c55e' : isPlayingTone ? '#e879f9' : '#a78bfa',
-                        boxShadow: speakerTested
-                          ? '0 0 8px #22c55e'
-                          : isPlayingTone
-                            ? '0 0 8px #e879f9'
-                            : 'none'
-                      }}
-                    />
-                    <span
-                      style={{
-                        fontSize: 9.5,
-                        fontWeight: 700,
-                        fontFamily: "'JetBrains Mono', monospace",
-                        color: speakerTested ? '#4ade80' : isPlayingTone ? '#f0abfc' : '#c084fc'
-                      }}
-                    >
-                      {speakerTested ? 'VERIFIED' : isPlayingTone ? 'TRANSMITTING' : 'READY'}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Volume Station: Purple Theme */}
-                <div
-                  className="no-drag"
-                  style={{
-                    padding: '8px 12px',
-                    borderRadius: 10,
-                    background: 'rgba(30, 24, 56, 0.5)',
-                    border: '1px solid rgba(139, 92, 246, 0.25)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    boxSizing: 'border-box',
-                    WebkitAppRegion: 'no-drag'
-                  } as React.CSSProperties}
-                >
-                  <div
-                    style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}
-                    onClick={() => setSpeakerVolume((prev) => (prev > 0 ? 0 : 0.8))}
-                  >
-                    {speakerVolume === 0 ? <VolumeX size={13} color="#f87171" /> : <Volume2 size={13} color="#c084fc" />}
-                    <span style={{ fontSize: 11.5, color: '#e2e8f0', fontWeight: 500 }}>Volume</span>
-                  </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, maxWidth: 140 }}>
-                    <input
-                      type="range"
-                      min="0"
-                      max="1"
-                      step="0.05"
-                      value={speakerVolume}
-                      onChange={(e) => setSpeakerVolume(parseFloat(e.target.value))}
-                      style={{
-                        width: '100%',
-                        height: 3,
-                        accentColor: '#c084fc',
-                        cursor: 'pointer'
-                      }}
-                    />
-                    <span
-                      style={{
-                        fontSize: 10,
-                        fontFamily: "'JetBrains Mono', monospace",
-                        color: '#c084fc',
-                        width: 30,
-                        textAlign: 'right'
-                      }}
-                    >
-                      {Math.round(speakerVolume * 100)}%
-                    </span>
-                  </div>
-                </div>
-
-                {/* Equalizer Visualizer & Output Meter (Purple Theme) */}
-                <div
-                  style={{
-                    background: 'rgba(14, 11, 26, 0.6)',
-                    border: '1px solid rgba(139, 92, 246, 0.18)',
-                    borderRadius: 10,
-                    padding: '10px 12px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 8
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                      <Sliders size={12} color="#c084fc" />
-                      <span style={{ fontSize: 9.5, fontWeight: 700, fontFamily: "'JetBrains Mono', monospace", color: '#a78bfa' }}>
-                        HARMONIC OUTPUT
-                      </span>
-                    </div>
-                    <span
-                      style={{
-                        fontSize: 9.5,
-                        fontFamily: "'JetBrains Mono', monospace",
-                        fontWeight: 600,
-                        color: '#c084fc'
-                      }}
-                    >
-                      {speakerTested ? 'Audible (Clean)' : isPlayingTone ? 'Playing 432Hz' : 'Standby'}
-                    </span>
-                  </div>
-
-                  {/* Equalizer Bars: Purple Gradient */}
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 3,
-                      height: 36
-                    }}
-                  >
-                    {speakerBars.map((bar, i) => {
-                      const barH = speakerTested ? 4 : isPlayingTone ? Math.max(3, Math.round(bar * 36)) : 3
-
-                      return (
-                        <div
-                          key={i}
-                          style={{
-                            flex: 1,
-                            height: `${barH}px`,
-                            borderRadius: 3,
-                            background: isPlayingTone
-                              ? 'linear-gradient(180deg, #e879f9 0%, #8b5cf6 100%)'
-                              : speakerTested
-                                ? 'rgba(167, 139, 250, 0.45)'
-                                : 'rgba(139, 92, 246, 0.15)',
-                            boxShadow: isPlayingTone && bar > 0.4 ? '0 0 8px rgba(168, 85, 247, 0.6)' : 'none',
-                            transition: isPlayingTone ? 'height 0.06s ease' : 'height 0.25s ease, background 0.25s'
-                          }}
-                        />
-                      )
-                    })}
-                  </div>
-
-                  {/* Progress Line: Purple & Light Purple */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                    <div
-                      style={{
-                        flex: 1,
-                        height: 3,
-                        borderRadius: 99,
-                        background: 'rgba(139, 92, 246, 0.15)',
-                        overflow: 'hidden'
-                      }}
-                    >
-                      <div
-                        style={{
-                          height: '100%',
-                          width: speakerTested ? '100%' : `${speakerProgress}%`,
-                          borderRadius: 99,
-                          background: 'linear-gradient(90deg, #8b5cf6 0%, #c084fc 100%)',
-                          boxShadow: isPlayingTone ? '0 0 10px rgba(168, 85, 247, 0.7)' : 'none',
-                          transition: 'width 0.08s ease'
-                        }}
-                      />
-                    </div>
-                    <span
-                      style={{
-                        fontSize: 9,
-                        fontFamily: "'JetBrains Mono', monospace",
-                        fontWeight: 600,
-                        color: '#c084fc',
-                        width: 32,
-                        textAlign: 'right'
-                      }}
-                    >
-                      {speakerTested ? '100%' : `${speakerProgress}%`}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Sound Profile Box: Purple Theme */}
-                <div
-                  style={{
-                    background: 'rgba(30, 22, 56, 0.4)',
-                    border: '1px solid rgba(139, 92, 246, 0.22)',
-                    borderRadius: 9,
-                    padding: '7px 11px',
-                    textAlign: 'center'
-                  }}
-                >
-                  <div
-                    style={{
-                      fontSize: 9.5,
-                      fontWeight: 700,
-                      textTransform: 'uppercase',
-                      letterSpacing: '0.07em',
-                      fontFamily: "'JetBrains Mono', monospace",
-                      color: isPlayingTone ? '#e879f9' : speakerTested ? '#4ade80' : '#c084fc',
-                      marginBottom: 2
-                    }}
-                  >
-                    {isPlayingTone ? 'Transmitting chime...' : speakerTested ? 'Audio confirmed ✓' : 'Click Check to test sound:'}
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 500,
-                      color: '#e2e8f0',
-                      lineHeight: 1.3
-                    }}
-                  >
-                    4-Note Studio Harmonic Chord (Spatial 432Hz)
-                  </div>
-                </div>
-
-                {/* 🟢 Action Row: Verified message and check button turn GREEN when verified */}
-                <div
-                  className="no-drag"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    paddingTop: 2,
-                    WebkitAppRegion: 'no-drag'
-                  } as React.CSSProperties}
-                >
-                  <span style={{ fontSize: 11, color: '#a78bfa' }}>
-                    {speakerTested ? (
-                      <span style={{ color: '#4ade80', display: 'flex', alignItems: 'center', gap: 5, fontWeight: 600 }}>
-                        <CheckCircle2 size={13} color="#4ade80" /> Sound Verified
-                      </span>
-                    ) : isPlayingTone ? (
-                      <span style={{ color: '#e879f9', display: 'flex', alignItems: 'center', gap: 4 }}>
-                        <Zap size={11} /> Playing tone...
-                      </span>
-                    ) : (
-                      'Click Check to listen'
-                    )}
-                  </span>
-
-                  <button
-                    onClick={playTestSound}
-                    disabled={isPlayingTone}
-                    style={{
-                      background: speakerTested
-                        ? 'rgba(34, 197, 94, 0.16)'
-                        : isPlayingTone
-                          ? 'rgba(139, 92, 246, 0.25)'
-                          : 'linear-gradient(135deg, #8b5cf6 0%, #6d28d9 100%)',
-                      border: `1px solid ${
-                        speakerTested
-                          ? 'rgba(34, 197, 94, 0.45)'
-                          : isPlayingTone
-                            ? 'rgba(192, 132, 252, 0.5)'
-                            : 'rgba(167, 139, 250, 0.4)'
-                      }`,
-                      borderRadius: 8,
-                      padding: '6px 14px',
-                      color: speakerTested ? '#4ade80' : '#ffffff',
-                      fontSize: 11,
-                      fontWeight: 600,
-                      cursor: isPlayingTone ? 'not-allowed' : 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      boxShadow: speakerTested
-                        ? '0 0 12px rgba(34, 197, 94, 0.2)'
-                        : isPlayingTone
-                          ? 'none'
-                          : '0 0 16px rgba(139, 92, 246, 0.35)',
-                      transition: 'all 0.15s'
-                    }}
-                  >
-                    {isPlayingTone ? (
-                      <>
-                        <Volume2 size={12} />
-                        Playing...
-                      </>
-                    ) : speakerTested ? (
-                      <>
-                        <Check size={12} color="#4ade80" />
-                        Verified
-                      </>
-                    ) : (
-                      <>
-                        <Play size={12} fill="#fff" />
-                        Check
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
+              <span className="pct">{micPct}%</span>
             </div>
           </div>
 
-          {/* ── Native Content Footer (Matching SetupPage with .content-footer-enhanced) ── */}
-          <footer className="content-footer-enhanced" style={{ padding: '12px 24px' }}>
-            <div className="footer-btn-row" style={{ justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                <span style={{ fontSize: 11, color: '#a78bfa', fontFamily: "'JetBrains Mono', monospace", fontWeight: 600 }}>
-                  SYSTEM STATUS:
-                </span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <div
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: '50%',
-                      background: micTested ? '#22c55e' : '#a78bfa',
-                      boxShadow: micTested ? '0 0 8px #22c55e' : 'none'
-                    }}
-                  />
-                  <span
-                    style={{
-                      fontSize: 11,
-                      color: micTested ? '#4ade80' : '#d8b4fe',
-                      fontWeight: 600,
-                      fontFamily: "'JetBrains Mono', monospace"
-                    }}
-                  >
-                    Mic {micTested ? 'Verified' : 'Pending'}
-                  </span>
-                </div>
-                <span style={{ fontSize: 11, color: '#4c1d95' }}>|</span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <div
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: '50%',
-                      background: speakerTested ? '#22c55e' : '#a78bfa',
-                      boxShadow: speakerTested ? '0 0 8px #22c55e' : 'none'
-                    }}
-                  />
-                  <span
-                    style={{
-                      fontSize: 11,
-                      color: speakerTested ? '#4ade80' : '#d8b4fe',
-                      fontWeight: 600,
-                      fontFamily: "'JetBrains Mono', monospace"
-                    }}
-                  >
-                    Speaker {speakerTested ? 'Verified' : 'Pending'}
-                  </span>
-                </div>
-              </div>
-
-              {bothReady ? (
-                <button
-                  type="button"
-                  className="primary-action-btn shimmer-btn footer-nav-btn footer-next-btn success"
-                  onClick={onProceed}
-                  style={{ flex: '0 0 auto', padding: '0 28px', height: 44 }}
-                >
-                  <div className="btn-shine" />
-                  <span>Start Interview</span>
-                  <ArrowRight size={18} />
-                </button>
-              ) : (
-                <div
-                  style={{
-                    fontSize: 11.5,
-                    color: '#a78bfa',
-                    fontFamily: "'JetBrains Mono', monospace",
-                    fontWeight: 500
-                  }}
-                >
-                  Complete both audio checks to unlock session
-                </div>
-              )}
+          {/* What to say */}
+          <div className="mt-prompt">
+            <div className={`k ${micTested ? 'ok' : micFailed ? 'bad' : ''}`}>
+              {micLive
+                ? 'Speak now'
+                : micTested
+                  ? 'We heard you'
+                  : micFailed
+                    ? 'Didn’t hear you — try again and speak up'
+                    : 'Say this out loud'}
             </div>
-          </footer>
-        </section>
+            <div className="v">
+              “
+              {micLive
+                ? promptWords.map((w, i) => (
+                    <span
+                      key={i}
+                      className={`w ${i < wordCursor ? 'done' : i === wordCursor ? 'on' : ''}`}
+                    >
+                      {w}
+                      {i < promptWords.length - 1 ? ' ' : ''}
+                    </span>
+                  ))
+                : PROMPT_PHRASE}
+              ”
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className={`mt-btn ${micLive ? 'busy' : micTested ? 'ok' : ''}`}
+            onClick={startMicCheck}
+            disabled={micLive}
+          >
+            {micLive ? (
+              <>
+                <Loader2 size={16} className="spin" />
+                Listening…
+              </>
+            ) : micTested ? (
+              <>
+                <RotateCcw size={15} />
+                Verified · Test again
+              </>
+            ) : (
+              <>
+                <Mic size={16} />
+                {micFailed ? 'Try again' : 'Start mic check'}
+              </>
+            )}
+          </button>
+        </motion.section>
+
+        {/* ═══ Speaker ═══ */}
+        <motion.section
+          className={`mt-card ${spkLive ? 'is-live' : ''} ${speakerTested ? 'is-ok' : ''}`}
+          initial={{ opacity: 0, y: 14 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.35, delay: 0.06, ease: [0.22, 1, 0.36, 1] }}
+          aria-labelledby="mt-spk-h"
+        >
+          <div className="mt-card-head">
+            <div className="mt-card-id">
+              <span className="mt-ico">
+                {spkLive && (
+                  <>
+                    <span className="ring" />
+                    <span className="ring" />
+                  </>
+                )}
+                {speakerTested ? <CheckCircle2 size={20} /> : <Headphones size={20} />}
+              </span>
+              <div style={{ minWidth: 0 }}>
+                <div id="mt-spk-h" className="mt-card-title">
+                  Speaker
+                </div>
+                <div className="mt-card-sub">Make sure you can hear sound</div>
+              </div>
+            </div>
+            <span className={`mt-chip ${speakerTested ? 'ok' : spkLive ? 'live' : ''}`}>
+              <span className="dot" />
+              {speakerTested ? 'Verified' : spkLive ? 'Playing' : 'Ready'}
+            </span>
+          </div>
+
+          {/* Volume */}
+          <div className="mt-volume mt-field">
+            <button
+              type="button"
+              className={`mt-mute ${speakerVolume === 0 ? 'muted' : ''}`}
+              aria-label={speakerVolume === 0 ? 'Unmute' : 'Mute'}
+              onClick={() => setSpeakerVolume((prev) => (prev > 0 ? 0 : 0.8))}
+            >
+              {speakerVolume === 0 ? <VolumeX size={17} /> : <Volume2 size={17} />}
+            </button>
+            <span className="lbl">Volume</span>
+            <input
+              className="mt-range"
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              value={speakerVolume}
+              aria-label="Test sound volume"
+              onChange={(e) => setSpeakerVolume(parseFloat(e.target.value))}
+              style={{ '--fill': `${Math.round(speakerVolume * 100)}%` } as React.CSSProperties}
+            />
+            <span className="pct">{Math.round(speakerVolume * 100)}%</span>
+          </div>
+
+          {/* Output */}
+          <div className="mt-viz">
+            <div className="mt-viz-top">
+              <span>Output</span>
+              <span className="val">
+                {speakerTested ? 'Played clearly' : spkLive ? 'Playing chime' : 'Waiting'}
+              </span>
+            </div>
+            <div
+              className={`mt-bars ${spkLive ? 'live' : ''} ${speakerTested ? 'ok' : ''}`}
+              aria-hidden
+            >
+              {speakerBars.map((bar, i) => (
+                <i key={i} style={{ height: barHeight(bar, spkLive, speakerTested) }} />
+              ))}
+            </div>
+            <div className="mt-track">
+              <div className="bar">
+                <div
+                  className={`fill ${speakerTested ? 'ok' : ''}`}
+                  style={{ width: `${spkPct}%` }}
+                />
+              </div>
+              <span className="pct">{spkPct}%</span>
+            </div>
+          </div>
+
+          <div className="mt-prompt">
+            <div className={`k ${speakerTested ? 'ok' : ''}`}>
+              {spkLive ? 'Listen' : speakerTested ? 'Sound played' : 'You should hear'}
+            </div>
+            <div className="v">A soft four-note chime</div>
+          </div>
+
+          <button
+            type="button"
+            className={`mt-btn ${spkLive ? 'busy' : speakerTested ? 'ok' : ''}`}
+            onClick={playTestSound}
+            disabled={spkLive}
+          >
+            {spkLive ? (
+              <>
+                <Volume2 size={16} />
+                Playing…
+              </>
+            ) : speakerTested ? (
+              <>
+                <RotateCcw size={15} />
+                Verified · Play again
+              </>
+            ) : (
+              <>
+                <Play size={15} fill="currentColor" />
+                Play test sound
+              </>
+            )}
+          </button>
+        </motion.section>
       </div>
 
-      {/* ── 🎬 MODERN CINEMATIC FILM-REEL COUNTDOWN OVERLAY ── */}
+      {/* ── Footer: progress + start ── */}
+      <footer className="mt-foot">
+        <div className="mt-steps" aria-label="Audio check progress">
+          <span className={`mt-step ${micTested ? 'ok' : ''}`}>
+            <span className="n">{micTested ? <Check size={12} strokeWidth={3} /> : 1}</span>
+            Microphone
+          </span>
+          <span className={`link ${micTested ? 'ok' : ''}`} />
+          <span className={`mt-step ${speakerTested ? 'ok' : ''}`}>
+            <span className="n">{speakerTested ? <Check size={12} strokeWidth={3} /> : 2}</span>
+            Speaker
+          </span>
+        </div>
+        {bothReady ? (
+          <button type="button" className="mt-btn mt-go" onClick={onProceed}>
+            Start interview
+            <ArrowRight size={17} />
+          </button>
+        ) : (
+          <span className="mt-hint">Finish both checks to start your interview</span>
+        )}
+      </footer>
+
+      {/* ── 🎬 Cinematic film-reel countdown (original design) ── */}
       {bothReady && countdown !== null && !isPaused && (
         <div
           className="no-drag"
-          style={{
-            position: 'absolute',
-            inset: 0,
-            zIndex: 100,
-            background: 'rgba(8, 9, 14, 0.9)',
-            backdropFilter: 'blur(20px)',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            WebkitAppRegion: 'no-drag'
-          } as React.CSSProperties}
+          style={
+            {
+              position: 'absolute',
+              inset: 0,
+              zIndex: 100,
+              background: 'rgba(8, 9, 14, 0.9)',
+              backdropFilter: 'blur(20px)',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              WebkitAppRegion: 'no-drag'
+            } as React.CSSProperties
+          }
         >
           {/* Fullscreen Crosshairs */}
           <div
@@ -1366,7 +782,8 @@ export default function MicSpeakerTest({ onProceed }: MicSpeakerTestProps): Reac
                 inset: 0,
                 borderRadius: '50%',
                 border: '2px dashed rgba(139, 92, 246, 0.4)',
-                boxShadow: '0 0 35px rgba(139, 92, 246, 0.35), inset 0 0 25px rgba(139, 92, 246, 0.15)'
+                boxShadow:
+                  '0 0 35px rgba(139, 92, 246, 0.35), inset 0 0 25px rgba(139, 92, 246, 0.15)'
               }}
             />
 
@@ -1393,10 +810,24 @@ export default function MicSpeakerTest({ onProceed }: MicSpeakerTestProps): Reac
             />
 
             {/* Cardinal Ticks */}
-            <div style={{ position: 'absolute', top: 3, width: 2, height: 6, background: '#a78bfa' }} />
-            <div style={{ position: 'absolute', bottom: 3, width: 2, height: 6, background: '#a78bfa' }} />
-            <div style={{ position: 'absolute', left: 3, width: 6, height: 2, background: '#a78bfa' }} />
-            <div style={{ position: 'absolute', right: 3, width: 6, height: 2, background: '#a78bfa' }} />
+            <div
+              style={{ position: 'absolute', top: 3, width: 2, height: 6, background: '#a78bfa' }}
+            />
+            <div
+              style={{
+                position: 'absolute',
+                bottom: 3,
+                width: 2,
+                height: 6,
+                background: '#a78bfa'
+              }}
+            />
+            <div
+              style={{ position: 'absolute', left: 3, width: 6, height: 2, background: '#a78bfa' }}
+            />
+            <div
+              style={{ position: 'absolute', right: 3, width: 6, height: 2, background: '#a78bfa' }}
+            />
 
             {/* Clock Hand / Radar Sweep */}
             <div
@@ -1467,8 +898,7 @@ export default function MicSpeakerTest({ onProceed }: MicSpeakerTestProps): Reac
             Ready • Starting Interview
           </div>
 
-          {/* Action Buttons — only Pause during the countdown. No Launch Now / back:
-              the run starts on its own when the reel hits zero. */}
+          {/* Only Pause during the countdown — the run starts on its own at zero. */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <button
               onClick={() => setIsPaused(true)}

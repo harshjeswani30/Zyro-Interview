@@ -1,11 +1,10 @@
-﻿import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import {
     initAI,
     generateInterviewAnswer,
     transcribeAudioOnly,
     analyzeScreen,
     SessionData,
-    getCurrentModelName,
     getSttLanguage
 } from '../services/aiService'
 import 'highlight.js/styles/github-dark.css'
@@ -638,6 +637,14 @@ export default function OverlayPage(): React.ReactElement {
 
         const currentFetchId = ++fetchIdRef.current
 
+        // Own Account and Unlimited sessions are not metered: no countdown, no
+        // trial-seconds updates, no auto-end (an Unlimited session runs to the end
+        // even if the plan expires meanwhile). The start time is kept for the log.
+        if (session?.aiSource === 'own_account' || session?.unlimited_expires_at) {
+            sessionStartTimeRef.current = Date.now()
+            return
+        }
+
         // Priority 1: Use trial info already in the session object (passes from start-interview)
         if (session?.trial_seconds_used !== undefined && session?.sessions_balance !== undefined) {
             const balance = session.sessions_balance
@@ -758,7 +765,9 @@ export default function OverlayPage(): React.ReactElement {
         sessionDeducted,
         sessionPayloadBalance: session?.sessions_balance,
         trialSecondsUsed: initialTrialUsedRef.current,
-        elapsedSeconds: sessionElapsedSec
+        elapsedSeconds: sessionElapsedSec,
+        ownAccount: session?.aiSource === 'own_account',
+        unlimitedUntil: session?.unlimited_expires_at ?? null
     })
     const { balanceKnown, remainingSeconds } = sessionClock
 
@@ -771,7 +780,22 @@ export default function OverlayPage(): React.ReactElement {
 
     // Placeholder rather than a wrong number: until the balance lands, any figure here
     // would be the trial allowance, which is not this user's clock.
-    const timerLabel = balanceKnown ? formatHHMMSS(remainingSeconds) : '--:--:--'
+    const timerLabel =
+        sessionClock.mode === 'own_account'
+            ? 'Own Account'
+            : sessionClock.mode === 'unlimited'
+              ? 'Unlimited'
+              : balanceKnown
+                ? formatHHMMSS(remainingSeconds)
+                : '--:--:--'
+    const timerCaption =
+        sessionClock.mode === 'own_account'
+            ? 'No limit'
+            : sessionClock.mode === 'unlimited'
+              ? sessionClock.unlimitedDaysLeft > 0
+                  ? `${sessionClock.unlimitedDaysLeft}d left`
+                  : 'Plan ended'
+              : undefined
 
     // Initial load
     useEffect(() => {
@@ -928,6 +952,7 @@ export default function OverlayPage(): React.ReactElement {
 
     const contentRef = useRef<HTMLDivElement>(null)
     const bottomChatInputRef = useRef<HTMLInputElement>(null)
+    const composerBlurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
     const [autoAnswer, setAutoAnswer] = useState(true)
     const [isManualListening, setIsManualListening] = useState(false)
     const [isAudioSpeaking, setIsAudioSpeaking] = useState(false)
@@ -2257,7 +2282,7 @@ export default function OverlayPage(): React.ReactElement {
             })
         })
         const c2 = window.api.onToggleListening(() => {
-            if (!autoAnswerRef.current) handleToggleManual()
+            if (!autoAnswerRef.current) handleToggleManualRef.current?.()
         })
         const c3 = window.api.onTriggerScreenScan(() => {
             handleAnalyzeScreenRef.current?.()
@@ -2265,19 +2290,29 @@ export default function OverlayPage(): React.ReactElement {
         const c4 = window.api.onScreenProtectionToggle((enabled) => {
             setScreenProtection(enabled)
         })
-        // There were two more subscriptions here, onToggleAutoAnswer and
-        // onClearTranscript. Both were declared in preload/index.d.ts but never
-        // implemented in preload/index.ts, so the optional calls resolved to undefined
-        // and the listeners never existed. Ctrl+A and Ctrl+Backspace are handled by the
-        // local keydown listener above, so nothing was lost -- the declarations are gone
-        // rather than half-wired.
+        const c5 = window.api.onToggleAutoAnswer?.(() => {
+            handleToggleAutoRef.current?.()
+        })
+        const c6 = window.api.onToggleMinimize?.(() => {
+            setMinimized((prev) => !prev)
+        })
+        const c7 = window.api.onClearTranscript?.(() => {
+            handleClearTranscript()
+        })
         return () => {
+            if (composerBlurTimerRef.current) {
+                clearTimeout(composerBlurTimerRef.current)
+                composerBlurTimerRef.current = null
+            }
             c1()
             c2()
             c3()
             c4()
+            c5?.()
+            c6?.()
+            c7?.()
         }
-    }, [])
+    }, [handleClearTranscript])
 
     const handleToggleManual = () => {
         if (isFinalizingRef.current || isGeneratingRef.current) return
@@ -2345,11 +2380,12 @@ export default function OverlayPage(): React.ReactElement {
             }
         }
         
-        // When switching to Manual Mode, focus the bottom chat input box automatically
-        if (!next) {
-            setTimeout(() => {
-                bottomChatInputRef.current?.focus()
-            }, 100)
+        // Switching back to Auto disables the composer, so drop temporary input focus.
+        // Switching to Manual must NOT auto-focus the composer — clicking the header
+        // Manual button should never steal OS focus away from the browser.
+        if (next) {
+            bottomChatInputRef.current?.blur()
+            window.api?.setOverlayInputFocus?.(false).catch(() => {})
         }
 
         // Sync to worker
@@ -2433,9 +2469,36 @@ export default function OverlayPage(): React.ReactElement {
         return fillerPatterns.some(p => p.test(normalized))
     }
 
+    const handleComposerFocusRequest = useCallback((): void => {
+        if (composerBlurTimerRef.current) {
+            clearTimeout(composerBlurTimerRef.current)
+            composerBlurTimerRef.current = null
+        }
+        window.api
+            ?.setOverlayInputFocus?.(true)
+            .then(() => {
+                bottomChatInputRef.current?.focus()
+            })
+            .catch(() => {})
+    }, [])
+
+    const handleComposerBlurRelease = useCallback((): void => {
+        if (composerBlurTimerRef.current) clearTimeout(composerBlurTimerRef.current)
+        composerBlurTimerRef.current = setTimeout(() => {
+            composerBlurTimerRef.current = null
+            if (document.activeElement !== bottomChatInputRef.current) {
+                window.api?.setOverlayInputFocus?.(false).catch(() => {})
+            }
+        }, 60)
+    }, [])
+
     const handleChatSubmit = async () => {
         const query = chatInput.trim()
         if (!query || isGenerating || isGeneratingRef.current) return
+
+        // Release temporary typing focus back to the browser as soon as the prompt submits.
+        bottomChatInputRef.current?.blur()
+        window.api?.setOverlayInputFocus?.(false).catch(() => {})
 
         // Block filler / non-question inputs silently — no feedback
         if (isFillerQuery(query)) {
@@ -2516,7 +2579,6 @@ export default function OverlayPage(): React.ReactElement {
     const timeBand: TimeBand = sessionClock.band
     const timeProgress = sessionClock.progress
     const transcriptLive = isAudioSpeaking || isManualListening
-    const modelName = getCurrentModelName()
 
     // One banner per threshold crossing, auto-dismissed after six seconds. The ref
     // is what stops a re-render inside the same band from re-firing it.
@@ -2622,7 +2684,7 @@ export default function OverlayPage(): React.ReactElement {
             {/* Stays put while minimized -- collapsing the deck should not cost you
                 sight of the session clock. Dock and timer tab are bound together. */}
             <div className="dock-wrap">
-                <TimerTab label={timerLabel} band={timeBand} progress={timeProgress} />
+                <TimerTab label={timerLabel} band={timeBand} progress={timeProgress} caption={timerCaption} />
                 <OverlayDock
                     statusText={statusText}
                     speaking={autoAnswer ? isAudioSpeaking : isManualListening}
@@ -2692,6 +2754,8 @@ export default function OverlayPage(): React.ReactElement {
                             onChange={setChatInput}
                             onSubmit={handleChatSubmit}
                             inputRef={bottomChatInputRef}
+                            onInputFocusRequest={handleComposerFocusRequest}
+                            onInputBlurRelease={handleComposerBlurRelease}
                         />
                     }
                 >
@@ -2711,7 +2775,6 @@ export default function OverlayPage(): React.ReactElement {
                                     answer={activePair.answer}
                                     time={formatClockShort(activePair.timestamp)}
                                     streaming={activePair.streaming}
-                                    model={modelName}
                                     copied={answerCopied}
                                     onCopy={handleCopyAnswer}
                                 />

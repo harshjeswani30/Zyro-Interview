@@ -70,7 +70,9 @@ export function renderMemoryBlock(
 
   while (lines.length > 1 && lines.join('\n').length > budget.maxBlockChars) lines.shift()
 
-  return `\n=== LIVE INTERVIEW SESSION MEMORY (ROLLING TIMELINE) ===\n${lines.join('\n')}\n=== END SESSION MEMORY ===\n`
+  // Without this rule a term from one answer (a tool, a metric) kept resurfacing in
+  // every later answer, because the model treated its own past answers as a template.
+  return `\n=== LIVE INTERVIEW SESSION MEMORY (ROLLING TIMELINE) ===\n${lines.join('\n')}\n=== END SESSION MEMORY ===\nUse this memory ONLY to understand follow-up questions and to stay consistent with facts I already stated. Do NOT repeat earlier points, terms, tools, metrics or examples in a new answer unless the interviewer asks about them again.\n`
 }
 
 class LiveSessionMemory {

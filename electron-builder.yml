@@ -13,11 +13,27 @@ files:
   - resources/**/*
   - package.json
   - node_modules/**/*
+  # On-device RAG embeddings (src/main/semanticEmbedder.ts): main process only loads
+  # the Node build of transformers.js + onnxruntime-node. The model itself is
+  # downloaded on first run, never shipped. Drop browser/WASM builds and sources.
+  - "!**/node_modules/onnxruntime-web/**"
+  - "!**/node_modules/@huggingface/transformers/src/**"
+  - "!**/node_modules/@huggingface/transformers/types/**"
+  - "!**/node_modules/@huggingface/transformers/dist/*.map"
+  - "!**/node_modules/@huggingface/transformers/dist/*.wasm"
+  - "!**/node_modules/@huggingface/transformers/dist/ort-wasm*"
+  - "!**/node_modules/@huggingface/transformers/dist/transformers.js"
+  - "!**/node_modules/@huggingface/transformers/dist/transformers.min.js"
+  - "!**/node_modules/@huggingface/transformers/dist/transformers.web*"
+  - "!**/node_modules/@huggingface/transformers/dist/transformers.node.min.*"
 asar: true
 asarUnpack:
   - resources/**
   - "**/node_modules/koffi/**"
   - "**/node_modules/@napi-rs/**"
+  - "**/node_modules/onnxruntime-node/**"
+  - "**/node_modules/sharp/**"
+  - "**/node_modules/@img/**"
 win:
   executableName: AppService
   target:
@@ -44,6 +60,8 @@ mac:
   files:
     - "!**/node_modules/koffi/**"
     - "!**/node_modules/@koromix/**"
+    - "!**/node_modules/onnxruntime-node/bin/napi-v3/win32/**"
+    - "!**/node_modules/onnxruntime-node/bin/napi-v3/linux/**"
   # pnpm installs native packages per-runner-arch; with both darwin variants
   # present (CI installs them via .npmrc supported-architectures) the two
   # arch-specific variants are identical across the x64/arm64 temp builds,

@@ -1995,7 +1995,10 @@
 .zv-overlay .orbits i {
   position: absolute;
   border-radius: 50%;
-  border: 1px solid var(--line-2);
+  /* Not var(--line-2): that is hsl(var(--border) / …), but main.css redefines
+     --border as rgba(), so the value is invalid and the whole `border` declaration
+     drops — every ring rendered with border-style none and vanished. */
+  border: 1px solid rgba(255, 255, 255, calc(0.08 + 0.1 * var(--overlay-op)));
   inset: 0;
 }
 

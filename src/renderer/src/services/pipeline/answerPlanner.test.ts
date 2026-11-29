@@ -4,7 +4,7 @@ import type { IntentResult } from './intentClassifier'
 
 const ALL: IntentResult['intent'][] = [
   'definitional', 'technical_concept', 'dsa_coding', 'system_design',
-  'behavioral', 'identity', 'project_deepdive', 'followup', 'general_factual'
+  'behavioral', 'identity', 'project_deepdive', 'work_experience', 'followup', 'hr_personal', 'general_factual'
 ]
 
 const intent = (i: IntentResult['intent']): IntentResult => ({
@@ -29,6 +29,11 @@ describe('planAnswer — completion budget', () => {
       expect(maxTokens).toBeGreaterThanOrEqual(320)
       expect(maxTokens).toBeLessThanOrEqual(1600)
     }
+  })
+
+  it('an unclassified question (any language) still gets the resume', () => {
+    expect(planAnswer(intent('general_factual')).profileContextPolicy).toBe('required')
+    expect(planAnswer(intent('work_experience')).profileContextPolicy).toBe('required')
   })
 
   it('budget scales with the bullet allowance', () => {

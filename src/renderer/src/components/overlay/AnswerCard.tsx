@@ -11,8 +11,6 @@ export interface AnswerCardProps {
     time: string
     /** True while tokens are still arriving. */
     streaming: boolean
-    /** Model label shown next to the title. */
-    model: string
     /** True right after a successful copy -- swaps the chip to its done state. */
     copied: boolean
     onCopy: () => void
@@ -23,7 +21,6 @@ function AnswerCardBase({
     answer,
     time,
     streaming,
-    model,
     copied,
     onCopy
 }: AnswerCardProps): React.ReactElement {
@@ -37,7 +34,6 @@ function AnswerCardBase({
             <div className="card__meta a-head">
                 <span className="glyph a-glyph">A</span>
                 <span className="card__title ttl">Answer</span>
-                {model && <span className="card__sub sub">· {model}</span>}
                 <span className="ts">{time}</span>
             </div>
             <div className="ans markdown-content">

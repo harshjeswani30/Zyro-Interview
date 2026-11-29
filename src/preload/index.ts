@@ -166,8 +166,13 @@ const api = {
     ipcRenderer.invoke('kb-delete', kbId),
   indexLocalContent: (source: string, content: string): Promise<number> =>
     ipcRenderer.invoke('index-local-content', { source, content }),
-  searchLocalVectorDb: (query: string, topK?: number): Promise<string[]> =>
-    ipcRenderer.invoke('search-local-vector-db', { query, topK }),
+  searchLocalVectorDb: (query: string, topK?: number, sources?: string[]): Promise<string[]> =>
+    ipcRenderer.invoke('search-local-vector-db', { query, topK, sources }),
+  clearLocalContent: (source: string): Promise<void> => ipcRenderer.invoke('clear-local-content', source),
+  refineResume: (
+    resumeText: string
+  ): Promise<{ status: 'ok' | 'unsupported' | 'error'; text?: string; truncated?: boolean; provider?: string; error?: string }> =>
+    ipcRenderer.invoke('refine-resume', resumeText),
   getScreenSize: (): Promise<{ width: number; height: number }> =>
     ipcRenderer.invoke('get-screen-size'),
   getDesktopSources: (): Promise<unknown[]> => ipcRenderer.invoke('get-desktop-sources'),
@@ -181,6 +186,8 @@ const api = {
     ipcRenderer.invoke('get-bounds'),
   setIgnoreMouseEvents: (ignore: boolean, options?: { forward: boolean }): void =>
     ipcRenderer.send('set-ignore-mouse', ignore, options),
+  setOverlayInputFocus: (enabled: boolean): Promise<boolean> =>
+    ipcRenderer.invoke('set-overlay-input-focus', enabled),
   setZoom: (level: number) => ipcRenderer.send('set-zoom', level),
   setOverlaySize: (width: number, height: number) =>
     ipcRenderer.send('set-overlay-size', { width, height }),
@@ -246,6 +253,27 @@ const api = {
     ipcRenderer.on('trigger-screen-scan', listener)
     return (): void => {
       ipcRenderer.removeListener('trigger-screen-scan', listener)
+    }
+  },
+  onToggleAutoAnswer: (cb: () => void): (() => void) => {
+    const listener = (): void => cb()
+    ipcRenderer.on('toggle-auto-answer', listener)
+    return (): void => {
+      ipcRenderer.removeListener('toggle-auto-answer', listener)
+    }
+  },
+  onToggleMinimize: (cb: () => void): (() => void) => {
+    const listener = (): void => cb()
+    ipcRenderer.on('toggle-minimize', listener)
+    return (): void => {
+      ipcRenderer.removeListener('toggle-minimize', listener)
+    }
+  },
+  onClearTranscript: (cb: () => void): (() => void) => {
+    const listener = (): void => cb()
+    ipcRenderer.on('clear-transcript', listener)
+    return (): void => {
+      ipcRenderer.removeListener('clear-transcript', listener)
     }
   },
   onInitSession: (cb: (data: unknown) => void): (() => void) => {

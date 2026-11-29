@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect, useRef } from 'react'
+import React, { useState, useCallback, useEffect } from 'react'
 import { motion, AnimatePresence, MotionConfig } from 'framer-motion'
 import { parseResumePDF, refineResumeWithAI, initAI, SessionData } from '../services/aiService'
 import {
@@ -11,10 +11,27 @@ import Tooltip from './Tooltip'
 import CloudSyncButton from './CloudSyncButton'
 import MinimalUpdateButton from './MinimalUpdateButton'
 import TeleprompterText from './TeleprompterText'
-import openaiLogo from '../assets/logos/openai.png'
-import claudeLogo from '../assets/logos/claude.png'
-import geminiLogo from '../assets/logos/gemini.webp'
-import zyroLogo from '../assets/logos/zyro-logo-mark.webp'
+import ProfileWizard from './ProfileWizard'
+import KbAddForm from './KbAddForm'
+import AiSourcePanel, { type ProviderId, type ProviderStatus } from './AiSourcePanel'
+import FinalCheck from './FinalCheck'
+import {
+  mergeLinked,
+  readLinkedProviders,
+  startupReconnectMessage,
+  writeLinkedProviders,
+  type SessionCheckResult
+} from '../services/providerSessions'
+import ResumeLibrary, { type ResumeBusyStage } from './ResumeLibrary'
+import {
+  LAST_PROFILE_STEP,
+  canOpenProfileStep,
+  firstInvalidProfileStep,
+  isProfileStepValid,
+  type ProfilePatch,
+  type ProfileStep,
+  type ProfileValues
+} from './profileWizardModel'
 import '../assets/aiSource.css'
 
 const HAMBURGER_VARIANTS = {
@@ -249,106 +266,20 @@ interface UserProfile {
   [key: string]: unknown
 }
 
-interface ShortcutTeleprompterCardProps {
-  icon: string
-  title: string
-  keyLabel: string | React.ReactNode
-  keyColor: 'purple' | 'blue' | 'emerald' | 'amber' | 'pink' | 'slate'
-  desc: string
-}
-
-function ShortcutTeleprompterCard({
-  icon,
-  title,
-  keyLabel,
-  keyColor,
-  desc
-}: ShortcutTeleprompterCardProps): React.ReactElement {
-  const containerRef = useRef<HTMLDivElement>(null)
-  const textRef = useRef<HTMLParagraphElement>(null)
-  const [scrollDistance, setScrollDistance] = useState<number>(0)
-  const [isHovered, setIsHovered] = useState<boolean>(false)
-  const [isClicked, setIsClicked] = useState<boolean>(false)
-
-  const measureOverflow = (): void => {
-    if (textRef.current && containerRef.current) {
-      const containerW = containerRef.current.clientWidth || containerRef.current.getBoundingClientRect().width
-      const textW = textRef.current.scrollWidth
-      const diff = textW - containerW
-      setScrollDistance(diff > 4 ? Math.ceil(diff + 24) : 0)
-    }
-  }
-
-  useEffect(() => {
-    measureOverflow()
-    const timer1 = setTimeout(measureOverflow, 100)
-    const timer2 = setTimeout(measureOverflow, 400)
-    window.addEventListener('resize', measureOverflow)
-    return () => {
-      clearTimeout(timer1)
-      clearTimeout(timer2)
-      window.removeEventListener('resize', measureOverflow)
-    }
-  }, [desc])
-
-  const active = (isHovered || isClicked) && scrollDistance > 0
-  const duration = Math.max(2.8, scrollDistance / 40)
-
-  return (
-    <div
-      className={`fc-shortcut-card ${isClicked ? 'clicked-active' : ''}`}
-      onClick={() => {
-        measureOverflow()
-        setIsClicked((prev) => !prev)
-      }}
-      onMouseEnter={() => {
-        measureOverflow()
-        setIsHovered(true)
-      }}
-      onMouseLeave={() => {
-        setIsHovered(false)
-      }}
-    >
-      <div className="fc-shortcut-card-header">
-        <div className="fc-sc-left">
-          <span className="fc-sc-icon">{icon}</span>
-          <span className="fc-sc-title">{title}</span>
-        </div>
-        {typeof keyLabel === 'string' ? (
-          <span className={`fc-sc-key ${keyColor}`}>{keyLabel}</span>
-        ) : (
-          keyLabel
-        )}
-      </div>
-      <div ref={containerRef} className={`fc-sc-desc-wrapper ${active ? 'overflowing' : ''}`}>
-        <p
-          ref={textRef}
-          className={`fc-sc-desc ${active ? 'teleprompter-active' : ''}`}
-          style={
-            active
-              ? ({
-                  '--scroll-offset': `${scrollDistance}px`,
-                  '--scroll-duration': `${duration}s`
-                } as React.CSSProperties)
-              : undefined
-          }
-        >
-          {desc}
-        </p>
-      </div>
-    </div>
-  )
-}
-
 export default function SetupPage({
   userProfile,
   onLogout,
-  onGoToMicTest
+  onGoToMicTest,
+  startBlockedReason,
+  onStartBlockedHandled
 }: {
   userProfile?: UserProfile | null
   onLogout?: () => void
   /** Called instead of directly launching the overlay, so App can show the mic/speaker test screen */
   onGoToMicTest?: (sessionData: unknown) => void
+  /** Why the last start-interview was refused after the mic test (App routes back here). */
+  startBlockedReason?: string | null
+  onStartBlockedHandled?: () => void
 }): React.ReactElement {
   const [name, setName] = useState('')
   const [role, setRole] = useState('')
@@ -366,19 +297,50 @@ export default function SetupPage({
   const [chatgptStatus, setChatgptStatus] = useState<'checking' | 'connected' | 'disconnected' | 'expired'>('checking')
   const [ownAccountSessionWarning, setOwnAccountSessionWarning] = useState<string | null>(null)
   const [claudeStatus, setClaudeStatus] = useState<'checking' | 'connected' | 'disconnected' | 'expired'>('checking')
-  const [chatgptExpanded, setChatgptExpanded] = useState(false)
-  const [claudeExpanded, setClaudeExpanded] = useState(false)
   const [geminiStatus, setGeminiStatus] = useState<'checking' | 'connected' | 'disconnected' | 'expired'>('checking')
-  const [geminiExpanded, setGeminiExpanded] = useState(false)
   const [glmStatus, setGlmStatus] = useState<'checking' | 'connected' | 'disconnected' | 'expired'>('checking')
-  const [glmExpanded, setGlmExpanded] = useState(false)
   const [providerLoading, setProviderLoading] = useState<'chatgpt' | 'claude' | 'gemini' | 'glm' | null>(null)
+
+  // AI Source step: one login / logout flow for every own-account provider (the four
+  // copies of this used to live inline, one per provider card).
+  const providerStatusSetters: Record<ProviderId, (s: ProviderStatus) => void> = {
+    chatgpt: setChatgptStatus,
+    claude: setClaudeStatus,
+    gemini: setGeminiStatus,
+    glm: setGlmStatus
+  }
+  // Providers the user has linked (persisted). A failed re-login keeps the account
+  // linked, so the next launch still asks to reconnect it. Only Disconnect unlinks.
+  const setLinked = (p: ProviderId, linked: boolean): void => {
+    const cur = readLinkedProviders(window.localStorage)
+    writeLinkedProviders(window.localStorage, linked ? [...cur, p] : cur.filter((x) => x !== p))
+  }
+  const connectProvider = async (p: ProviderId): Promise<void> => {
+    setProviderLoading(p)
+    providerStatusSetters[p]('checking')
+    try {
+      const res = await window.api.openProviderLogin(p)
+      providerStatusSetters[p](res.connected ? 'connected' : 'disconnected')
+      if (res.connected) setLinked(p, true)
+    } catch {
+      providerStatusSetters[p]('disconnected')
+    } finally {
+      setProviderLoading(null)
+    }
+  }
+  const disconnectProviderAccount = async (p: ProviderId): Promise<void> => {
+    await window.api.disconnectProvider(p)
+    providerStatusSetters[p]('disconnected')
+    setLinked(p, false)
+  }
   const [activeKbId, setActiveKbId] = useState('')
   const [kbs, setKbs] = useState<{ id: string; title: string; created_at: string }[]>([])
   const [newKbTitle, setNewKbTitle] = useState('')
   const [newKbContent, setNewKbContent] = useState('')
   const [kbLoading, setKbLoading] = useState(false)
   const [error, setError] = useState('')
+  // Non-error note from résumé extraction (e.g. saved as plain text).
+  const [resumeNotice, setResumeNotice] = useState('')
   const [autoAnswer, setAutoAnswer] = useState(true)
   const [experienceLevel, setExperienceLevel] = useState<'fresher' | 'experienced'>('fresher')
   const [experienceDuration, setExperienceDuration] = useState('')
@@ -387,14 +349,14 @@ export default function SetupPage({
   // Answer language selection (1–2 entries; defaults to Hindi single-mode so existing
   // behavior is preserved). Mode (single vs dual) is DERIVED from the length.
   const [responseLanguages, setResponseLanguages] = useState<LanguageCode[]>(['en'])
-  const [isResponseLangOpen, setIsResponseLangOpen] = useState(false)
-  const responseLangDropdownRef = React.useRef<HTMLDivElement>(null)
-  const [isLangDropdownOpen, setIsLangDropdownOpen] = useState(false)
-  const langDropdownRef = React.useRef<HTMLDivElement>(null)
+  // Profile Setup wizard: which of its 4 sub-steps is showing, and which way we moved.
+  const [profileStep, setProfileStep] = useState<ProfileStep>(0)
+  const [profileStepDir, setProfileStepDir] = useState<1 | -1>(1)
   const [isSidebarMenuOpen, setIsSidebarMenuOpen] = useState(false)
   const menuContainerRef = React.useRef<HTMLDivElement>(null)
   const [interviewContent, setInterviewContent] = useState('')
-  const [resumeInputMode, setResumeInputMode] = useState<'upload' | 'text'>('upload')
+  // Which stage of adding a resume is running (shown on the Parse/Save button).
+  const [resumeStage, setResumeStage] = useState<ResumeBusyStage>(null)
   const [manualResumeTitle, setManualResumeTitle] = useState('')
   const [manualResumeText, setManualResumeText] = useState('')
   const [showPaywall, setShowPaywall] = useState(false)
@@ -430,6 +392,53 @@ export default function SetupPage({
   }
 
   const [showByokPaywall, setShowByokPaywall] = useState(false)
+  const [byokRefreshing, setByokRefreshing] = useState(false)
+  const [byokStillLocked, setByokStillLocked] = useState(false)
+  const [showByokUnlocked, setShowByokUnlocked] = useState(false)
+  // Unlimited fair use: the plan is already running a session on another machine.
+  const [showSessionInUse, setShowSessionInUse] = useState(false)
+
+  // start-interview refusals, wherever they came from (direct start or after the
+  // mic test), land on the matching explanation.
+  const showStartBlocked = useCallback((reason: string | undefined): void => {
+    if (reason === 'own_account_locked') setShowByokPaywall(true)
+    else if (reason === 'session_in_use') setShowSessionInUse(true)
+    else setShowPaywall(true)
+  }, [])
+
+  useEffect(() => {
+    if (!startBlockedReason) return
+    showStartBlocked(startBlockedReason)
+    onStartBlockedHandled?.()
+  }, [startBlockedReason, onStartBlockedHandled, showStartBlocked])
+
+  // Payment happens on the website; App keeps the profile in sync (realtime + 6s poll +
+  // window focus). The moment the unlock lands while the paywall is open, swap it for
+  // a confirmation so the user knows Own Account is ready.
+  useEffect(() => {
+    if (showByokPaywall && hasByokAccess) {
+      setShowByokPaywall(false)
+      setByokStillLocked(false)
+      setShowByokUnlocked(true)
+    }
+  }, [showByokPaywall, hasByokAccess])
+
+  const refreshByokStatus = useCallback(async (): Promise<void> => {
+    setByokRefreshing(true)
+    setByokStillLocked(false)
+    try {
+      const profile = await window.api.supabaseGetProfile()
+      if (profile) {
+        window.dispatchEvent(new CustomEvent('force-profile-refresh', { detail: profile }))
+        const exp = (profile as { byok_expires_at?: string }).byok_expires_at
+        if (!exp || new Date(exp).getTime() <= Date.now()) setByokStillLocked(true)
+      }
+    } catch {
+      setByokStillLocked(true)
+    } finally {
+      setByokRefreshing(false)
+    }
+  }, [])
 
   const formatTime = (seconds: number): string => {
     const mins = Math.floor(seconds / 60)
@@ -438,39 +447,54 @@ export default function SetupPage({
   }
 
 
+  // These flags tell the answer pipeline (aiService) which accounts to use. A status of
+  // 'checking' is not written: during the startup check the flags keep their last
+  // known value instead of all flipping to false for a few seconds.
   useEffect(() => {
-    localStorage.setItem('zyro_chatgpt_connected', String(chatgptStatus === 'connected'))
-    localStorage.setItem('zyro_claude_connected', String(claudeStatus === 'connected'))
-    localStorage.setItem('zyro_gemini_connected', String(geminiStatus === 'connected'))
-    localStorage.setItem('zyro_glm_connected', String(glmStatus === 'connected'))
+    const flags: [string, typeof chatgptStatus][] = [
+      ['zyro_chatgpt_connected', chatgptStatus],
+      ['zyro_claude_connected', claudeStatus],
+      ['zyro_gemini_connected', geminiStatus],
+      ['zyro_glm_connected', glmStatus]
+    ]
+    for (const [key, status] of flags) {
+      if (status !== 'checking') localStorage.setItem(key, String(status === 'connected'))
+    }
   }, [chatgptStatus, claudeStatus, geminiStatus, glmStatus])
-  // Check provider connection status on mount and when ai_source tab is visited
-  // On app start, validate each linked account's session for real (not just that a
-  // cookie exists) so an expired/dead session shows red + a reconnect prompt BEFORE
-  // the user relies on it. Runs once in the background; also pre-warms the bridges.
+
+  // Every app launch: check each own account FOR REAL (a live request through its
+  // session, not just "a cookie exists"). If the user is on Own Accounts and ANY account
+  // they linked no longer works, ask them to reconnect it. Offline: wait for the
+  // network instead of reporting healthy sessions as expired.
   useEffect(() => {
     const asStatus = (s: 'valid' | 'expired' | 'disconnected'): 'connected' | 'expired' | 'disconnected' =>
       s === 'valid' ? 'connected' : s
+    let cancelled = false
     const validate = async (): Promise<void> => {
       setChatgptStatus('checking'); setClaudeStatus('checking'); setGeminiStatus('checking'); setGlmStatus('checking')
       try {
-        const r = await window.api.validateProviderSessions()
+        const r: SessionCheckResult = await window.api.validateProviderSessions()
+        if (cancelled) return
         setChatgptStatus(asStatus(r.chatgpt))
         setClaudeStatus(asStatus(r.claude))
         setGeminiStatus(asStatus(r.gemini))
         setGlmStatus(asStatus(r.glm))
-        const names: Record<string, string> = { chatgpt: 'ChatGPT', claude: 'Claude', gemini: 'Gemini', glm: 'GLM' }
-        const expired = Object.entries(r).filter(([, v]) => v === 'expired').map(([k]) => names[k])
-        setOwnAccountSessionWarning(
-          expired.length
-            ? `${expired.join(', ')} ${expired.length > 1 ? 'sessions have' : 'session has'} expired. Open Setup → AI Source and reconnect.`
-            : null
-        )
+        const linked = mergeLinked(readLinkedProviders(window.localStorage), r)
+        writeLinkedProviders(window.localStorage, linked)
+        const usingOwn = (() => { try { return localStorage.getItem('zyro_ai_source') === 'own_account' } catch { return false } })()
+        setOwnAccountSessionWarning(startupReconnectMessage(usingOwn, linked, r))
       } catch {
+        if (cancelled) return
         setChatgptStatus('disconnected'); setClaudeStatus('disconnected'); setGeminiStatus('disconnected'); setGlmStatus('disconnected')
       }
     }
-    validate()
+    const onOnline = (): void => { void validate() }
+    if (navigator.onLine) void validate()
+    else window.addEventListener('online', onOnline, { once: true })
+    return () => {
+      cancelled = true
+      window.removeEventListener('online', onOnline)
+    }
   }, [])
   useEffect(() => {
     const cleanup = window.api.onInterviewEnd(() => {
@@ -499,23 +523,17 @@ export default function SetupPage({
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
-      if (langDropdownRef.current && !langDropdownRef.current.contains(event.target as Node)) {
-        setIsLangDropdownOpen(false)
-      }
-      if (responseLangDropdownRef.current && !responseLangDropdownRef.current.contains(event.target as Node)) {
-        setIsResponseLangOpen(false)
-      }
       if (menuContainerRef.current && !menuContainerRef.current.contains(event.target as Node)) {
         setIsSidebarMenuOpen(false)
       }
     }
-    if (isLangDropdownOpen || isResponseLangOpen || isSidebarMenuOpen) {
+    if (isSidebarMenuOpen) {
       document.addEventListener('mousedown', handleClickOutside)
     }
     return () => {
       document.removeEventListener('mousedown', handleClickOutside)
     }
-  }, [isLangDropdownOpen, isResponseLangOpen, isSidebarMenuOpen])
+  }, [isSidebarMenuOpen])
 
   // -- Wire up auto-update events ------------------------------
   useEffect(() => {
@@ -633,11 +651,88 @@ export default function SetupPage({
     [name, role, company, language, resumes, selectedResumeId, autoAnswer, experienceLevel, experienceDuration, workHistory, codingLanguage, responseLanguages, interviewContent, activeKbId]
   )
 
+  // -- Profile Setup wizard ------------------------------------------------------
+  const profileValues: ProfileValues = {
+    name,
+    role,
+    company,
+    autoAnswer,
+    responseLanguages,
+    codingLanguage,
+    experienceLevel,
+    experienceDuration,
+    workHistory
+  }
+
+  const updateProfile = (patch: ProfilePatch): void => {
+    if (patch.name !== undefined) setName(patch.name)
+    if (patch.role !== undefined) setRole(patch.role)
+    if (patch.company !== undefined) setCompany(patch.company)
+    if (patch.autoAnswer !== undefined) setAutoAnswer(patch.autoAnswer)
+    if (patch.responseLanguages !== undefined) setResponseLanguages(patch.responseLanguages)
+    if (patch.codingLanguage !== undefined) setCodingLanguage(patch.codingLanguage)
+    if (patch.experienceLevel !== undefined) setExperienceLevel(patch.experienceLevel)
+    if (patch.experienceDuration !== undefined) setExperienceDuration(patch.experienceDuration)
+    if (patch.workHistory !== undefined) setWorkHistory(patch.workHistory)
+    if (error) setError('')
+    saveData(patch)
+  }
+
+  const goToProfileStep = (target: ProfileStep): void => {
+    if (target === profileStep) return
+    setProfileStepDir(target > profileStep ? 1 : -1)
+    setProfileStep(target)
+  }
+
+  const isProfileComplete = firstInvalidProfileStep(profileValues) === null
+  const canAdvanceProfile =
+    profileStep === LAST_PROFILE_STEP ? isProfileComplete : isProfileStepValid(profileStep, profileValues)
+
+  const advanceProfile = (): void => {
+    if (!canAdvanceProfile) return
+    if (profileStep < LAST_PROFILE_STEP) {
+      goToProfileStep((profileStep + 1) as ProfileStep)
+    } else {
+      setError('')
+      setStep(2)
+    }
+  }
+
+  // Coming back to Profile Setup (e.g. "Start" bounced us here because the name is
+  // missing): never leave the wizard sitting past a step with a missing field.
+  useEffect(() => {
+    if (step !== 1) return
+    if (!canOpenProfileStep(profileStep, profileValues)) {
+      const firstMissing = firstInvalidProfileStep(profileValues)
+      if (firstMissing !== null) {
+        setProfileStepDir(-1)
+        setProfileStep(firstMissing)
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step])
+
   const handlePickResume = useCallback(async () => {
     const file = await window.api.pickResume()
     if (!file) return
     setResumeFile({ name: file.name || 'resume', data: file.data })
     setError('')
+  }, [])
+
+  // Drag-and-drop on the Resume Library drop zone: same shape as pickResume (base64).
+  const handleDropResume = useCallback((file: File) => {
+    if (!/\.pdf$/i.test(file.name) && file.type !== 'application/pdf') {
+      setError('Failed to parse resume: Only PDF files can be dropped here.')
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => {
+      const url = String(reader.result || '')
+      setResumeFile({ name: file.name, data: url.slice(url.indexOf(',') + 1) })
+      setError('')
+    }
+    reader.onerror = () => setError('Failed to parse resume: The file could not be read.')
+    reader.readAsDataURL(file)
   }, [])
 
   const handleParseResume = useCallback(async () => {
@@ -663,12 +758,17 @@ export default function SetupPage({
         interviewContent: interviewContent.trim() ? interviewContent.trim() : undefined,
         activeKbId: activeKbId || undefined
       })
+      setResumeNotice('')
+      setResumeStage('reading')
       const rawText = await parseResumePDF(resumeFile.data)
-      const refinedText = await refineResumeWithAI(rawText)
+      if (!rawText.trim()) throw new Error('No text could be read from this PDF.')
+      setResumeStage('refining')
+      const refined = await refineResumeWithAI(rawText)
+      setResumeNotice(refined.warning || '')
       const newResume: Resume = {
         id: Date.now().toString(),
         name: resumeFile.name || 'Resume',
-        text: refinedText
+        text: refined.text
       }
       const updatedResumes = [...resumes, newResume]
       setResumes(updatedResumes)
@@ -681,6 +781,7 @@ export default function SetupPage({
       setError(`Failed to parse resume: ${message}`)
     } finally {
       setIsParsing(false)
+      setResumeStage(null)
     }
   }, [resumeFile, name, role, company, language, autoAnswer, resumes, saveData, experienceLevel, experienceDuration, workHistory, codingLanguage, responseLanguages, interviewContent, activeKbId])
 
@@ -708,9 +809,13 @@ export default function SetupPage({
         interviewContent: interviewContent.trim() ? interviewContent.trim() : undefined,
         activeKbId: activeKbId || undefined
       })
+      setResumeNotice('')
+      setResumeStage('refining')
       let refinedText = ''
       try {
-        refinedText = await refineResumeWithAI(manualResumeText.trim())
+        const refined = await refineResumeWithAI(manualResumeText.trim())
+        refinedText = refined.text
+        setResumeNotice(refined.warning || '')
       } catch {
         refinedText = manualResumeText.trim()
       }
@@ -731,6 +836,7 @@ export default function SetupPage({
       setError(`Failed to save resume: ${message}`)
     } finally {
       setIsParsing(false)
+      setResumeStage(null)
     }
   }, [manualResumeTitle, manualResumeText, name, role, company, language, autoAnswer, resumes, saveData, experienceLevel, experienceDuration, workHistory, codingLanguage, responseLanguages, interviewContent, activeKbId])
 
@@ -747,26 +853,41 @@ export default function SetupPage({
       return
     }
 
-    if (aiSource === 'own_account') {
+    const isOwnAccount = aiSource === 'own_account'
+
+    if (isOwnAccount) {
+      // Own Account needs the unlock — not credits. Credits are only for Zyro Gateway.
+      if (!hasByokAccess) {
+        setShowByokPaywall(true)
+        return
+      }
       try {
-        const [cg, cl] = await Promise.all([
-          window.api.getProviderStatus('chatgpt'),
-          window.api.getProviderStatus('claude')
-        ])
-        const cgOk = !!cg?.connected
-        const clOk = !!cl?.connected
-        setChatgptStatus(cgOk ? 'connected' : 'disconnected')
-        setClaudeStatus(clOk ? 'connected' : 'disconnected')
-        if (!cgOk && !clOk) {
-          setOwnAccountSessionWarning('Neither your ChatGPT nor Claude account session is currently connected. Please link at least one provider account in the AI Source tab, or switch to Zyro AI Gateway.')
+        const statuses = await Promise.all(
+          (['chatgpt', 'claude', 'gemini', 'glm'] as const).map((p) =>
+            window.api.getProviderStatus(p).then((s) => !!s?.connected).catch(() => false)
+          )
+        )
+        // getProviderStatus only sees whether a login cookie exists. No cookie means
+        // disconnected. A cookie does NOT overrule a verified 'expired' from the startup
+        // check (the cookie of a dead session is still there).
+        const ids = ['chatgpt', 'claude', 'gemini', 'glm'] as const
+        const usable = ids.map((p, i) => {
+          if (!statuses[i]) return false
+          const current = { chatgpt: chatgptStatus, claude: claudeStatus, gemini: geminiStatus, glm: glmStatus }[p]
+          return current !== 'expired'
+        })
+        ids.forEach((p, i) => {
+          if (!statuses[i]) providerStatusSetters[p]('disconnected')
+          else if (usable[i]) providerStatusSetters[p]('connected')
+        })
+        if (!usable.some(Boolean)) {
+          setOwnAccountSessionWarning('None of your own accounts (ChatGPT, Claude, Gemini or GLM) is currently connected. Please link at least one provider account in the AI Source tab, or switch to Zyro AI Gateway.')
           return
         }
       } catch (err) {
         console.warn('Failed to verify provider sessions before start:', err)
       }
-    }
-
-    if (unlimitedDaysLeft <= 0 && sessionsBalance <= 0 && trialRemainingSeconds <= 0) {
+    } else if (unlimitedDaysLeft <= 0 && sessionsBalance <= 0 && trialRemainingSeconds <= 0) {
       setShowPaywall(true)
       return
     }
@@ -785,7 +906,16 @@ export default function SetupPage({
       codingLanguage,
       responseLanguages,
       interviewContent: interviewContent.trim() ? interviewContent.trim() : undefined,
-      activeKbId: activeKbId || undefined
+      // Own Account sessions are unmetered: main skips the balance check and billing,
+      // and the overlay shows no countdown.
+      aiSource,
+      activeKbId: activeKbId || undefined,
+      // RAG source name of the ACTIVE knowledge base ('kb_<title>', see kb-save).
+      // Retrieval is restricted to it, so inactive KBs never leak into answers.
+      activeKbSource: (() => {
+        const kb = kbs.find((k) => k.id === activeKbId)
+        return kb ? `kb_${kb.title}` : undefined
+      })()
     }
 
     console.log('[Setup] Starting Interview with Context:', {
@@ -807,14 +937,14 @@ export default function SetupPage({
       // the user is on the mic/speaker test screen. Do NOT call startInterview here
       // because that would immediately open the overlay window.
       // startInterview will be called by App.tsx once the user clicks "Proceed".
-      window.api.prewarmGatewayToken?.().catch(() => {/* silent */})
+      // Own Account sessions get their (stt-only) token in startInterview instead: a
+      // full-scope pre-warm here would fail for a user with no credits.
+      if (!isOwnAccount) window.api.prewarmGatewayToken?.().catch(() => {/* silent */})
       onGoToMicTest(sessionData)
     } else {
       // Original flow (scheduled sessions, etc.): call startInterview directly.
-      window.api.startInterview(sessionData).then((res: { allowed: boolean } | null) => {
-        if (res && !res.allowed) {
-          setShowPaywall(true)
-        }
+      window.api.startInterview(sessionData).then((res: { allowed: boolean; reason?: string } | null) => {
+        if (res && !res.allowed) showStartBlocked(res.reason)
       })
     }
   }, [
@@ -835,19 +965,33 @@ export default function SetupPage({
     responseLanguages,
     interviewContent,
     activeKbId,
-    onGoToMicTest
+    kbs,
+    onGoToMicTest,
+    aiSource,
+    hasByokAccess,
+    unlimitedDaysLeft,
+    showStartBlocked,
+    chatgptStatus,
+    claudeStatus,
+    geminiStatus,
+    glmStatus
   ])
 
 
 
 
   const handleDeleteResume = useCallback(
-    (id: string, e: React.MouseEvent) => {
-      e.stopPropagation()
+    (id: string) => {
       const updated = resumes.filter((r) => r.id !== id)
       setResumes(updated)
-      if (selectedResumeId === id) setSelectedResumeId(updated[0]?.id || '')
-      saveData({ resumes: updated })
+      // Deleting the active resume leaves none active: the user picks the next one
+      // on purpose instead of the AI silently switching to another resume.
+      const nextSelected = selectedResumeId === id ? '' : selectedResumeId
+      setSelectedResumeId(nextSelected)
+      saveData({ resumes: updated, selectedResumeId: nextSelected })
+      // Drop the on-device RAG copy now instead of leaving the deleted résumé on disk
+      // until the next interview start re-indexes the selected one.
+      window.api?.clearLocalContent?.('resume').catch(() => {})
     },
     [resumes, selectedResumeId, saveData]
   )
@@ -1329,718 +1473,88 @@ export default function SetupPage({
             </div>
           </header>
 
-          <div className="content-scrollable" style={step === 3 ? { padding: '20px 28px', display: 'flex', flexDirection: 'column' } : undefined}>
+          <div
+            className="content-scrollable"
+            style={
+              step === 3
+                ? { padding: '20px 28px', display: 'flex', flexDirection: 'column' }
+                : step === 2
+                  ? { padding: '12px 18px', display: 'flex', flexDirection: 'column', overflow: 'hidden' }
+                  : undefined
+            }
+          >
             {step === 1 && (
               <div className="setup-step fade-in">
-
-                <div className="step-body">
-                  <div
-                    className={`toggle-card-modern ${autoAnswer ? 'active' : ''}`}
-                    onClick={() => {
-                      const newVal = !autoAnswer
-                      setAutoAnswer(newVal)
-                      saveData({ autoAnswer: newVal })
-                    }}
-                  >
-                    <div className="tc-info">
-                      <div className="tc-title-row">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="currentColor" viewBox="0 0 256 256" className="text-purple-400">
-                          <path d="M200,48H136V16a8,8,0,0,0-16,0V48H56A32,32,0,0,0,24,80V192a32,32,0,0,0,32,32H200a32,32,0,0,0,32-32V80A32,32,0,0,0,200,48ZM152,176a8,8,0,0,1-8,8H112a8,8,0,0,1,0-16h32A8,8,0,0,1,152,176Zm16-40a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,136Z" opacity="0.2" /><path d="M200,40H136V16a8,8,0,0,0-16,0V40H56A32,32,0,0,0,24,72V192a32,32,0,0,0,32,32H200a32,32,0,0,0,32-32V72A32,32,0,0,0,200,40Zm16,152a16,16,0,0,1-16,16H56a16,16,0,0,1-16-16V72A16,16,0,0,1,56,56H200a16,16,0,0,1,16,16ZM80,108a12,12,0,1,1,12,12A12,12,0,0,1,80,108Zm72,0a12,12,0,1,1,12,12A12,12,0,0,1,152,108Z" />
-                        </svg>
-                        <span className="tc-title">Auto-Answer Mode</span>
-                        <span className="tc-badge">BETA</span>
-                      </div>
-                      <p className="tc-desc">
-                        AI operates continuously, automatically answering every 5 seconds.
-                      </p>
-                    </div>
-                    <div className="tc-switch"><div className="tc-knob" /></div>
-                  </div>
-
-
-
-                  <div className="field-group-modern">
-                    <label>Your Full Name *</label>
-                    <div className="input-with-icon">
-                      <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="currentColor" viewBox="0 0 256 256" className="icon">
-                        <path d="M234.38,210a123.36,123.36,0,0,0-60.78-53.23,72,72,0,1,0-91.2,0A123.36,123.36,0,0,0,21.62,210a8,8,0,1,0,13.85,8C49.13,193.53,77.37,180,109,177.8l12.16,30.4a8,8,0,0,0,14.8,0L148.12,177.8c31.63,2.2,59.87,15.73,73.53,40.2a8,8,0,1,0,13.73-8ZM72,96a56,56,0,1,1,56,56A56.06,56.06,0,0,1,72,96Z" />
-                      </svg>
-                      <input
-                        placeholder="e.g. Rahul Sharma"
-                        value={name}
-                        onChange={(e) => {
-                          setName(e.target.value)
-                          saveData({ name: e.target.value })
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid-2">
-                    <div className="field-group-modern">
-                      <label>Applying for Role *</label>
-                      <div className="input-with-icon">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="currentColor" viewBox="0 0 256 256" className="icon">
-                          <path d="M216,56H176V48a24,24,0,0,0-24-24H104A24,24,0,0,0,80,48v8H40A16,16,0,0,0,24,72V200a16,16,0,0,0,16,16H216a16,16,0,0,0,16-16V72A16,16,0,0,0,216,56ZM96,48a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96ZM216,200H40V72H216V200Z" />
-                        </svg>
-                        <input
-                          placeholder="e.g. Software Engineer"
-                          value={role}
-                          onChange={(e) => {
-                            setRole(e.target.value)
-                            saveData({ role: e.target.value })
-                          }}
-                        />
-                      </div>
-                    </div>
-                    <div className="field-group-modern">
-                      <label>Company (Interviewing For)</label>
-                      <div className="input-with-icon">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="currentColor" viewBox="0 0 256 256" className="icon">
-                          <path d="M240,208H224V96a16,16,0,0,0-16-16H144V48a16,16,0,0,0-24.88-13.32L39.12,82.91A16,16,0,0,0,32,96V208H16a8,8,0,0,0,0,16H240a8,8,0,0,0,0-16ZM208,96V208H144V96ZM48,96l80-48V208H48Z" />
-                        </svg>
-                        <input
-                          placeholder="e.g. Google"
-                          value={company}
-                          onChange={(e) => {
-                            setCompany(e.target.value)
-                            saveData({ company: e.target.value })
-                          }}
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="field-group-modern" ref={responseLangDropdownRef} style={{ position: 'relative' }}>
-                    <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span>Answer Language(s) *</span>
-                      <span style={{ fontSize: '11px', color: '#a78bfa', fontWeight: 600, background: 'rgba(167,139,250,0.12)', padding: '2px 8px', borderRadius: '6px', border: '1px solid rgba(167,139,250,0.2)' }}>
-                        {responseLanguages.length === 2 ? 'Dual mode' : 'Single mode'}
-                      </span>
-                    </label>
-                    <p style={{ fontSize: '11px', color: '#64748b', margin: '2px 0 6px', lineHeight: 1.4 }}>
-                      Reply in {responseLanguages.map((c) => languageLabel(c)).join(' or ')}. Any other spoken language falls back to English. (Pick up to 2.)
-                    </p>
-
-                    <div
-                      className={`custom-select-trigger ${isResponseLangOpen ? 'active' : ''}`}
-                      onClick={() => setIsResponseLangOpen(!isResponseLangOpen)}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                        {responseLanguages.map((code) => {
-                          const opt = RESPONSE_LANGUAGES.find((l) => l.id === code)
-                          return (
-                            <div key={code} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                              <span style={{ fontSize: '15px' }}>{opt?.icon || '🌐'}</span>
-                              <span style={{ color: '#f8fafc', fontWeight: 600, fontSize: '14px', letterSpacing: '0.2px' }}>
-                                {opt?.name || languageLabel(code)}
-                              </span>
-                            </div>
-                          )
-                        })}
-                      </div>
-
-                      <div style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        color: isResponseLangOpen ? '#c4b5fd' : '#64748b',
-                        transform: isResponseLangOpen ? 'rotate(180deg)' : 'rotate(0deg)',
-                        transition: 'transform 0.25s cubic-bezier(0.4, 0, 0.2, 1), color 0.2s ease'
-                      }}>
-                        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 256 256">
-                          <path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80a8,8,0,0,1,11.32-11.32L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z" />
-                        </svg>
-                      </div>
-                    </div>
-                    {isResponseLangOpen && (
-                      <div className="custom-select-menu">
-                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '6px' }}>
-                          {RESPONSE_LANGUAGES.map((lang) => {
-                            const isSelected = responseLanguages.includes(lang.id)
-                            const atCap = responseLanguages.length >= 2
-                            const isDisabled = !isSelected && atCap
-                            return (
-                              <div
-                                key={lang.id}
-                                className={`custom-select-option ${isSelected ? 'selected' : ''}`}
-                                style={isDisabled ? { opacity: 0.4, cursor: 'not-allowed' } : undefined}
-                                onClick={() => {
-                                  let next: LanguageCode[]
-                                  if (isSelected) {
-                                    next = responseLanguages.filter((c) => c !== lang.id)
-                                    if (next.length === 0) return // keep at least one
-                                  } else {
-                                    if (atCap) return // capped at 2
-                                    next = [...responseLanguages, lang.id]
-                                  }
-                                  setResponseLanguages(next)
-                                  saveData({ responseLanguages: next })
-                                }}
-                              >
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                  <span style={{ fontSize: '15px' }}>{lang.icon}</span>
-                                  <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                    <span style={{ fontSize: '13px', fontWeight: isSelected ? 700 : 500, color: isSelected ? '#fff' : '#cbd5e1' }}>
-                                      {lang.name}
-                                    </span>
-                                    <span style={{ fontSize: '9.5px', color: isSelected ? '#c4b5fd' : '#64748b' }}>
-                                      {lang.tag}
-                                    </span>
-                                  </div>
-                                </div>
-                                {isSelected && (
-                                  <div style={{ color: '#a78bfa', display: 'flex', alignItems: 'center' }}>
-                                    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 256 256">
-                                      <path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z" />
-                                    </svg>
-                                  </div>
-                                )}
-                              </div>
-                            )
-                          })}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="field-group-modern" ref={langDropdownRef} style={{ position: 'relative' }}>
-                    <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span>Preferred Coding Language *</span>
-                      <span style={{ fontSize: '11px', color: '#a78bfa', fontWeight: 600, background: 'rgba(167,139,250,0.12)', padding: '2px 8px', borderRadius: '6px', border: '1px solid rgba(167,139,250,0.2)' }}>
-                        {CODING_LANGUAGES.find(l => l.id === codingLanguage)?.tag || 'DSA & Code Output'}
-                      </span>
-                    </label>
-                    
-                    <div
-                      className={`custom-select-trigger ${isLangDropdownOpen ? 'active' : ''}`}
-                      onClick={() => setIsLangDropdownOpen(!isLangDropdownOpen)}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <div style={{
-                          width: '28px',
-                          height: '28px',
-                          borderRadius: '8px',
-                          background: 'rgba(139, 92, 246, 0.15)',
-                          border: '1px solid rgba(139, 92, 246, 0.3)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          fontSize: '15px'
-                        }}>
-                          {CODING_LANGUAGES.find(l => l.id === codingLanguage)?.icon || '💻'}
-                        </div>
-                        <span style={{ color: '#f8fafc', fontWeight: 600, fontSize: '14px', letterSpacing: '0.2px' }}>
-                          {CODING_LANGUAGES.find(l => l.id === codingLanguage)?.name || codingLanguage}
-                        </span>
-                      </div>
-
-                      <div style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        color: isLangDropdownOpen ? '#c4b5fd' : '#64748b',
-                        transform: isLangDropdownOpen ? 'rotate(180deg)' : 'rotate(0deg)',
-                        transition: 'transform 0.25s cubic-bezier(0.4, 0, 0.2, 1), color 0.2s ease'
-                      }}>
-                        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 256 256">
-                          <path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80a8,8,0,0,1,11.32-11.32L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z" />
-                        </svg>
-                      </div>
-                    </div>
-
-                    {isLangDropdownOpen && (
-                      <div className="custom-select-menu">
-                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '6px' }}>
-                          {CODING_LANGUAGES.map((lang) => {
-                            const isSelected = codingLanguage === lang.id
-                            return (
-                              <div
-                                key={lang.id}
-                                className={`custom-select-option ${isSelected ? 'selected' : ''}`}
-                                onClick={() => {
-                                  setCodingLanguage(lang.id)
-                                  saveData({ codingLanguage: lang.id })
-                                  setIsLangDropdownOpen(false)
-                                }}
-                              >
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                  <span style={{ fontSize: '15px' }}>{lang.icon}</span>
-                                  <div style={{ display: 'flex', flexDirection: 'column' }}>
-                                    <span style={{ fontSize: '13px', fontWeight: isSelected ? 700 : 500, color: isSelected ? '#fff' : '#cbd5e1' }}>
-                                      {lang.name}
-                                    </span>
-                                    <span style={{ fontSize: '9.5px', color: isSelected ? '#c4b5fd' : '#64748b' }}>
-                                      {lang.tag}
-                                    </span>
-                                  </div>
-                                </div>
-                                {isSelected && (
-                                  <div style={{ color: '#a78bfa', display: 'flex', alignItems: 'center' }}>
-                                    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 256 256">
-                                      <path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z" />
-                                    </svg>
-                                  </div>
-                                )}
-                              </div>
-                            )
-                          })}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="field-group-modern">
-                    <label>Experience Level *</label>
-                    <div style={{ display: 'flex', gap: '10px', marginTop: '4px' }}>
-                      <button
-                        type="button"
-                        onClick={() => { setExperienceLevel('fresher'); saveData({ experienceLevel: 'fresher' }) }}
-                        style={{
-                          flex: 1, padding: '10px 0', borderRadius: '10px', fontWeight: 700, fontSize: '13px',
-                          cursor: 'pointer', transition: 'all 0.2s ease',
-                          background: experienceLevel === 'fresher' ? 'linear-gradient(135deg, rgba(139,92,246,0.3), rgba(99,102,241,0.2))' : 'rgba(255,255,255,0.04)',
-                          border: experienceLevel === 'fresher' ? '1.5px solid rgba(139,92,246,0.6)' : '1.5px solid rgba(255,255,255,0.08)',
-                          color: experienceLevel === 'fresher' ? '#c4b5fd' : '#64748b'
-                        }}
-                      >
-                        🎓 Fresher
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => { setExperienceLevel('experienced'); saveData({ experienceLevel: 'experienced' }) }}
-                        style={{
-                          flex: 1, padding: '10px 0', borderRadius: '10px', fontWeight: 700, fontSize: '13px',
-                          cursor: 'pointer', transition: 'all 0.2s ease',
-                          background: experienceLevel === 'experienced' ? 'linear-gradient(135deg, rgba(139,92,246,0.3), rgba(99,102,241,0.2))' : 'rgba(255,255,255,0.04)',
-                          border: experienceLevel === 'experienced' ? '1.5px solid rgba(139,92,246,0.6)' : '1.5px solid rgba(255,255,255,0.08)',
-                          color: experienceLevel === 'experienced' ? '#c4b5fd' : '#64748b'
-                        }}
-                      >
-                        💼 Experienced
-                      </button>
-                    </div>
-                    {experienceLevel === 'experienced' && (
-                      <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                        <div className="input-with-icon">
-                          <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="currentColor" viewBox="0 0 256 256" className="icon">
-                            <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm64-88a8,8,0,0,1-8,8H128a8,8,0,0,1-8-8V72a8,8,0,0,1,16,0v48h48A8,8,0,0,1,192,128Z" />
-                          </svg>
-                          <input
-                            placeholder="How long? e.g. 6 months, 1 year, 2.5 years"
-                            value={experienceDuration}
-                            onChange={(e) => {
-                              setExperienceDuration(e.target.value)
-                              saveData({ experienceDuration: e.target.value })
-                            }}
-                          />
-                        </div>
-                        <textarea
-                          placeholder="(Optional) Past work details — e.g. Worked at TechCorp as a React developer for 1 year, built an e-commerce platform."
-                          value={workHistory}
-                          rows={3}
-                          onChange={(e) => {
-                            setWorkHistory(e.target.value)
-                            saveData({ workHistory: e.target.value })
-                          }}
-                          style={{
-                            width: '100%',
-                            background: 'rgba(255,255,255,0.04)',
-                            border: '1.5px solid rgba(255,255,255,0.08)',
-                            borderRadius: '10px',
-                            color: '#e2e8f0',
-                            padding: '10px 12px',
-                            fontSize: '13px',
-                            resize: 'vertical',
-                            outline: 'none',
-                            fontFamily: 'inherit',
-                            lineHeight: 1.5
-                          }}
-                        />
-                        <p style={{ fontSize: '11px', color: '#475569', margin: 0 }}>If left blank, AI will only mention your experience duration without any past work details.</p>
-                      </div>
-                    )}
-                  </div>
-                </div>
+                <ProfileWizard
+                  step={profileStep}
+                  direction={profileStepDir}
+                  values={profileValues}
+                  languageOptions={RESPONSE_LANGUAGES}
+                  codingOptions={CODING_LANGUAGES}
+                  onChange={updateProfile}
+                  onGoTo={goToProfileStep}
+                  onAdvance={advanceProfile}
+                />
 
                 {error && <div className="error-modern">{error}</div>}
               </div>
             )}
 
             {step === 2 && (
-              <div className="setup-step fade-in">
-                <div className="step-body">
-                  {/* -- Mode Selection Header: Segmented Glass Switcher -- */}
-                  <div style={{
-                    display: 'flex',
-                    background: 'rgba(255, 255, 255, 0.03)',
-                    padding: '4px',
-                    borderRadius: '12px',
-                    border: '1px solid rgba(255, 255, 255, 0.08)',
-                    marginBottom: '16px',
-                    gap: '6px'
-                  }}>
-                    <button
-                      type="button"
-                      onClick={() => setResumeInputMode('upload')}
-                      style={{
-                        flex: 1,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: '8px',
-                        padding: '10px 0',
-                        borderRadius: '9px',
-                        fontSize: '13px',
-                        fontWeight: 600,
-                        cursor: 'pointer',
-                        transition: 'all 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
-                        background: resumeInputMode === 'upload' ? 'linear-gradient(135deg, rgba(139, 92, 246, 0.35), rgba(99, 102, 241, 0.2))' : 'transparent',
-                        border: resumeInputMode === 'upload' ? '1px solid rgba(167, 139, 250, 0.5)' : '1px solid transparent',
-                        color: resumeInputMode === 'upload' ? '#fff' : '#94a3b8',
-                        boxShadow: resumeInputMode === 'upload' ? '0 2px 10px rgba(139, 92, 246, 0.25)' : 'none'
-                      }}
-                    >
-                      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 256 256">
-                        <path d="M213.66,82.34l-56-56A8,8,0,0,0,152,24H56A16,16,0,0,0,40,40V216a16,16,0,0,0,16,16H200a16,16,0,0,0,16-16V88A8,8,0,0,0,213.66,82.34ZM160,51.31,188.69,80H160ZM200,216H56V40h88V88a8,8,0,0,0,8,8h48V216Zm-32-80a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,136Zm0,32a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,168Z" />
-                      </svg>
-                      <span>Upload PDF Document</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setResumeInputMode('text')}
-                      style={{
-                        flex: 1,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: '8px',
-                        padding: '10px 0',
-                        borderRadius: '9px',
-                        fontSize: '13px',
-                        fontWeight: 600,
-                        cursor: 'pointer',
-                        transition: 'all 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
-                        background: resumeInputMode === 'text' ? 'linear-gradient(135deg, rgba(139, 92, 246, 0.35), rgba(99, 102, 241, 0.2))' : 'transparent',
-                        border: resumeInputMode === 'text' ? '1px solid rgba(167, 139, 250, 0.5)' : '1px solid transparent',
-                        color: resumeInputMode === 'text' ? '#fff' : '#94a3b8',
-                        boxShadow: resumeInputMode === 'text' ? '0 2px 10px rgba(139, 92, 246, 0.25)' : 'none'
-                      }}
-                    >
-                      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 256 256">
-                        <path d="M227.31,73.37,182.63,28.69a16,16,0,0,0-22.63,0L36.69,152A15.86,15.86,0,0,0,32,163.31V208a16,16,0,0,0,16,16H92.69A15.86,15.86,0,0,0,104,219.31L227.31,96a16,16,0,0,0,0-22.63ZM92.69,208H48V163.31l88-88L180.69,120ZM192,108.69,147.31,64l24-24L216,84.69Z" />
-                      </svg>
-                      <span>Paste Plain Text</span>
-                    </button>
-                  </div>
-
-                  {/* -- Mode A: Upload PDF -- */}
-                  {resumeInputMode === 'upload' && (
-                    <div style={{ animation: 'fadeIn 0.2s ease' }}>
-                      <button className="add-resume-btn-large" onClick={handlePickResume}>
-                        <div className="plus-icon">
-                          <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="currentColor" viewBox="0 0 256 256">
-                            <path d="M213.66,82.34l-56-56A8,8,0,0,0,152,24H56A16,16,0,0,0,40,40V216a16,16,0,0,0,16,16H200a16,16,0,0,0,16-16V88A8,8,0,0,0,213.66,82.34ZM160,51.31,188.69,80H160ZM200,216H56V40h88V88a8,8,0,0,0,8,8h48V216Zm-32-80a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,136Zm0,32a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,168Z" />
-                          </svg>
-                        </div>
-                        <div className="btn-text">
-                          <p className="title">Select PDF Resume</p>
-                          <p className="subtitle">Click to browse your documents (.pdf format)</p>
-                        </div>
-                      </button>
-
-                      {resumeFile && (
-                        <div className="parsing-status-modern" style={{ marginBottom: '16px' }}>
-                          <div className="ps-info">
-                            <span className="ps-icon">
-                              <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="currentColor" viewBox="0 0 256 256">
-                                <path d="M213.66,82.34l-56-56A8,8,0,0,0,152,24H56A16,16,0,0,0,40,40V216a16,16,0,0,0,16,16H200a16,16,0,0,0,16-16V88A8,8,0,0,0,213.66,82.34ZM160,51.31,188.69,80H160ZM200,216H56V40h88V88a8,8,0,0,0,8,8h48V216Zm-32-80a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,136Zm0,32a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,168Z" />
-                              </svg>
-                            </span>
-                            <div className="ps-info-text">
-                              <p className="ps-name">{resumeFile.name}</p>
-                              <p className="ps-meta">{((resumeFile.data.length * 3) / 4 / 1024).toFixed(1)} KB</p>
-                            </div>
-                          </div>
-                          <div className="ps-actions">
-                            <button className="secondary-btn btn-sm" onClick={() => setResumeFile(null)}>
-                              Cancel
-                            </button>
-                            <button className="parse-btn-modern" onClick={handleParseResume} disabled={isParsing}>
-                              {isParsing ? (
-                                <span className="laser-scan-loader">
-                                  <span>Parsing...</span>
-                                </span>
-                              ) : (
-                                <>
-                                  <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 256 256">
-                                    <path d="M215.79,121.79l-45.17,14.65a8,8,0,0,0-5.22,5.22l-14.65,45.17a8,8,0,0,1-15.2,0L121,141.66A8,8,0,0,0,114.34,135L69.17,120.35a8,8,0,0,1,0-15.2l45.17-14.65a8,8,0,0,0,5.22-5.22L134.21,40.11a8,8,0,0,1,15.2,0L164.06,85.28a8,8,0,0,0,5.22,5.22l45.17,14.65a8,8,0,0,1,1.34,16.64Z" />
-                                  </svg>
-                                  <span>Parse & Save</span>
-                                </>
-                              )}
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* -- Mode B: Paste Plain Text -- */}
-                  {resumeInputMode === 'text' && (
-                    <div
-                      style={{
-                        background: 'rgba(255, 255, 255, 0.025)',
-                        border: '1px solid rgba(139, 92, 246, 0.25)',
-                        borderRadius: '16px',
-                        padding: '16px',
-                        marginBottom: '20px',
-                        animation: 'fadeIn 0.2s ease',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '12px'
-                      }}
-                    >
-                      <div className="field-group-modern">
-                        <label>Resume Version / Profile Title *</label>
-                        <div className="input-with-icon">
-                          <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="currentColor" viewBox="0 0 256 256" className="icon">
-                            <path d="M224,48H32A16,16,0,0,0,16,64V192a16,16,0,0,0,16,16H224a16,16,0,0,0,16-16V64A16,16,0,0,0,224,48ZM64,128a8,8,0,0,1,8-8H96a8,8,0,0,1,0,16H72a8,8,0,0,1,0-16Zm48,0a8,8,0,0,1,8-8h64a8,8,0,0,1,0,16H120a8,8,0,0,1,0-16Z" />
-                          </svg>
-                          <input
-                            placeholder="e.g. Senior Frontend Resume (React & TS)"
-                            value={manualResumeTitle}
-                            onChange={(e) => setManualResumeTitle(e.target.value)}
-                          />
-                        </div>
-                      </div>
-
-                      <div className="field-group-modern">
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                          <label style={{ margin: 0 }}>Resume Details / Experience Text *</label>
-                          <span style={{ fontSize: '11px', color: '#64748b' }}>{manualResumeText.length} chars</span>
-                        </div>
-                        <textarea
-                          placeholder="Paste your resume content, summary, skills, past experience, projects, or education here..."
-                          value={manualResumeText}
-                          onChange={(e) => setManualResumeText(e.target.value)}
-                          rows={5}
-                          style={{
-                            width: '100%',
-                            background: 'rgba(255, 255, 255, 0.04)',
-                            border: '1.5px solid rgba(255, 255, 255, 0.08)',
-                            borderRadius: '10px',
-                            color: '#e2e8f0',
-                            padding: '10px 12px',
-                            fontSize: '13px',
-                            resize: 'vertical',
-                            outline: 'none',
-                            fontFamily: 'inherit',
-                            lineHeight: 1.5
-                          }}
-                        />
-                      </div>
-
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-                        {manualResumeText && (
-                          <button
-                            type="button"
-                            className="secondary-btn btn-sm"
-                            onClick={() => { setManualResumeText(''); setManualResumeTitle('') }}
-                          >
-                            Clear
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="parse-btn-modern"
-                          onClick={handleSaveManualResume}
-                          disabled={isParsing || !manualResumeText.trim()}
-                          style={{ padding: '8px 16px', fontSize: '13px' }}
-                        >
-                          {isParsing ? (
-                            <span className="laser-scan-loader">
-                              <span>Refining...</span>
-                            </span>
-                          ) : (
-                            <>
-                              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 256 256">
-                                <path d="M215.79,121.79l-45.17,14.65a8,8,0,0,0-5.22,5.22l-14.65,45.17a8,8,0,0,1-15.2,0L121,141.66A8,8,0,0,0,114.34,135L69.17,120.35a8,8,0,0,1,0-15.2l45.17-14.65a8,8,0,0,0,5.22-5.22L134.21,40.11a8,8,0,0,1,15.2,0L164.06,85.28a8,8,0,0,0,5.22,5.22l45.17,14.65a8,8,0,0,1,1.34,16.64Z" />
-                              </svg>
-                              <span>Save & Add to Library</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* -- Resume Library List -- */}
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px' }}>
-                    <span style={{ fontSize: '13px', fontWeight: 600, color: '#94a3b8' }}>
-                      Saved Resumes ({resumes.length})
-                    </span>
-                    <span style={{ fontSize: '11px', color: '#64748b' }}>Select active resume for AI prompt context</span>
-                  </div>
-
-                  <div className="resume-list-modern">
-                    {resumes.map((r) => (
-                      <div
-                        key={r.id}
-                        className={`resume-item-modern ${selectedResumeId === r.id ? 'active' : ''}`}
-                        onClick={() => {
-                          setSelectedResumeId(r.id)
-                          saveData({ selectedResumeId: r.id })
-                        }}
-                      >
-                        <div className="ri-icon">
-                          <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="currentColor" viewBox="0 0 256 256">
-                            <path d="M213.66,82.34l-56-56A8,8,0,0,0,152,24H56A16,16,0,0,0,40,40V216a16,16,0,0,0,16,16H200a16,16,0,0,0,16-16V88A8,8,0,0,0,213.66,82.34ZM160,51.31,188.69,80H160ZM200,216H56V40h88V88a8,8,0,0,0,8,8h48V216Zm-32-80a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,136Zm0,32a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,168Z" />
-                          </svg>
-                        </div>
-                        <div className="ri-info">
-                          <p className="ri-name">{r.name}</p>
-                          <p className="ri-meta">ID: {r.id.substring(r.id.length - 4)} • {r.text.length} chars</p>
-                        </div>
-                        {selectedResumeId === r.id && (
-                          <span style={{ fontSize: '11px', color: '#a78bfa', fontWeight: 600, background: 'rgba(167,139,250,0.15)', padding: '2px 8px', borderRadius: '6px', marginRight: '4px' }}>
-                            ACTIVE
-                          </span>
-                        )}
-                        <Tooltip content="Delete Resume" position="left">
-                          <button className="ri-delete" onClick={(e) => handleDeleteResume(r.id, e)}>×</button>
-                        </Tooltip>
-                      </div>
-                    ))}
-                    {resumes.length === 0 && !resumeFile && (
-                      <div className="empty-state-modern">
-                        <p>No resumes added yet. Upload a PDF or paste text above.</p>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {error && <div className="error-modern">{error}</div>}
-              </div>
+              <ResumeLibrary
+                resumes={resumes}
+                activeId={selectedResumeId}
+                onSetActive={(id) => {
+                  setSelectedResumeId(id)
+                  saveData({ selectedResumeId: id })
+                }}
+                onDelete={handleDeleteResume}
+                pickedFile={
+                  resumeFile
+                    ? { name: resumeFile.name, sizeLabel: `${((resumeFile.data.length * 3) / 4 / 1024).toFixed(1)} KB` }
+                    : null
+                }
+                onPickFile={handlePickResume}
+                onDropFile={handleDropResume}
+                onClearFile={() => setResumeFile(null)}
+                onParse={handleParseResume}
+                busy={isParsing ? resumeStage ?? 'refining' : null}
+                manualTitle={manualResumeTitle}
+                manualText={manualResumeText}
+                onManualTitleChange={setManualResumeTitle}
+                onManualTextChange={setManualResumeText}
+                onSaveManual={handleSaveManualResume}
+                notice={resumeNotice}
+                onDismissNotice={() => setResumeNotice('')}
+                error={error}
+                onDismissError={() => setError('')}
+              />
             )}
 
             {step === 'knowledge_base' && (
               <div className="setup-step fade-in">
+                <AnimatePresence mode="wait" initial={false}>
                 {showKbAddForm ? (
-                  /* -- Form View: Glassmorphic Material Creation Form -- */
-                  <div className="kb-form-glass">
-                    <div className="kb-form-header">
-                      <div className="kb-form-header-left">
-                        <div className="kb-form-header-icon">
-                          ??
-                        </div>
-                        <div>
-                          <h3 className="kb-form-header-title">Add Preparation Material</h3>
-                          <p className="kb-form-header-sub">Notes, cheat sheets & QA docs for live AI matching</p>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="uiverse-cancel-btn"
-                        style={{ height: '28px', padding: '0 12px', fontSize: '11.5px' }}
-                        onClick={() => setShowKbAddForm(false)}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-
-                    <div className="field-group-modern">
-                      <label>Title / Topic Name *</label>
-                      <div className="input-with-icon">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="currentColor" viewBox="0 0 256 256" className="icon">
-                          <path d="M224,48H32A16,16,0,0,0,16,64V192a16,16,0,0,0,16,16H224a16,16,0,0,0,16-16V64A16,16,0,0,0,224,48ZM64,128a8,8,0,0,1,8-8H96a8,8,0,0,1,0,16H72a8,8,0,0,1,0-16Zm48,0a8,8,0,0,1,8-8h64a8,8,0,0,1,0,16H120a8,8,0,0,1,0-16Z" />
-                        </svg>
-                        <input
-                          type="text"
-                          placeholder="e.g. Google System Design, Behavioral QA, Cheat Sheet"
-                          value={newKbTitle}
-                          onChange={(e) => setNewKbTitle(e.target.value)}
-                          disabled={kbLoading}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="field-group-modern">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                        <label style={{ margin: 0 }}>Content (Paste Plain Text or Q&A) *</label>
-                        <span style={{ fontSize: '10.5px', color: newKbContent.length > 0 ? '#a78bfa' : '#64748b', fontWeight: 600 }}>
-                          {newKbContent.length.toLocaleString()} characters
-                        </span>
-                      </div>
-                      <div className="input-with-icon" style={{ alignItems: 'flex-start' }}>
-                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="currentColor" viewBox="0 0 256 256" className="icon" style={{ top: '14px' }}>
-                          <path d="M208,32H48A16,16,0,0,0,32,48V208a16,16,0,0,0,16,16H208a16,16,0,0,0,16-16V48A16,16,0,0,0,208,32Zm-16,48H64V48H192ZM64,80H192v96H64Zm128,128H64V192H192Z" />
-                        </svg>
-                        <textarea
-                          className="kb-textarea-modern"
-                          placeholder="Paste interview questions and answers, documentation, code snippets, or cheat sheets here..."
-                          value={newKbContent}
-                          onChange={(e) => setNewKbContent(e.target.value)}
-                          disabled={kbLoading}
-                          rows={6}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="kb-form-hint">
-                      <span>💡</span>
-                      <span>AI uses on-device vector indexing to instantly retrieve and prioritize this content when asked relevant interview questions.</span>
-                    </div>
-
-                    <div style={{ display: 'flex', gap: '10px', justifyContent: 'space-between', alignItems: 'center', marginTop: '6px' }}>
-                      <div>
-                        {newKbContent && (
-                          <button
-                            type="button"
-                            className="secondary-btn btn-sm"
-                            style={{ height: '28px', fontSize: '11px' }}
-                            onClick={() => { setNewKbTitle(''); setNewKbContent('') }}
-                            disabled={kbLoading}
-                          >
-                            Clear All
-                          </button>
-                        )}
-                      </div>
-                      <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-                        <button
-                          type="button"
-                          className="uiverse-cancel-btn"
-                          onClick={() => setShowKbAddForm(false)}
-                          disabled={kbLoading}
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          className="kb-submit-btn"
-                          onClick={handleSaveAndProcessKb}
-                          disabled={kbLoading || !newKbTitle.trim() || !newKbContent.trim()}
-                        >
-                          {kbLoading ? (
-                            <>
-                              <svg className="animate-spin" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ animation: 'spin 1s linear infinite' }}>
-                                <path d="M21 12a9 9 0 1 1-6.219-8.56" />
-                              </svg>
-                              <span>Processing Vector Index...</span>
-                            </>
-                          ) : (
-                            <>
-                              <svg width="15" height="15" viewBox="0 0 256 256" fill="currentColor">
-                                <path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z" />
-                              </svg>
-                              <span>Save & Index Material</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
+                  <KbAddForm
+                    key="kb-add-form"
+                    title={newKbTitle}
+                    content={newKbContent}
+                    loading={kbLoading}
+                    existingTitles={kbs.map((k) => k.title)}
+                    onTitleChange={setNewKbTitle}
+                    onContentChange={setNewKbContent}
+                    onClear={() => { setNewKbTitle(''); setNewKbContent('') }}
+                    onCancel={() => setShowKbAddForm(false)}
+                    onSave={handleSaveAndProcessKb}
+                  />
                 ) : (
-                  /* -- Dashboard View: Modern Glassmorphism Material Cards Grid -- */
+                  <motion.div
+                    key="kb-dashboard"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1, transition: { duration: 0.2 } }}
+                    exit={{ opacity: 0, transition: { duration: 0.15 } }}
+                  >
+                  {/* -- Dashboard View: Modern Glassmorphism Material Cards Grid -- */}
                   <div className="material-dashboard">
                     <div className="material-dashboard-header">
                       <span className="material-dashboard-title">Real-time Content Matching</span>
@@ -2156,1031 +1670,54 @@ export default function SetupPage({
                       )}
                     </div>
                   </div>
+                  </motion.div>
                 )}
+                </AnimatePresence>
 
                 {error && <div className="error-modern" style={{ marginTop: '12px' }}>{error}</div>}
               </div>
             )}
 
             {step === 3 && (
-              <div className="setup-step fade-in final-check-container">
-                {/* Upper Section: 4 Summary Stats Cards (2x2 Grid) */}
-                <div className="final-check-summary-grid">
-                  {/* Card 1: Profile */}
-                  <div className="final-check-card">
-                    <div className="fc-card-header profile">
-                      <svg width="12" height="12" fill="currentColor" viewBox="0 0 256 256">
-                        <path d="M234.38,210a123.36,123.36,0,0,0-60.78-53.23,72,72,0,1,0-91.2,0A123.36,123.36,0,0,0,21.62,210a8,8,0,1,0,13.85,8C49.13,193.53,77.37,180,109,177.8l12.16,30.4a8,8,0,0,0,14.8,0L148.12,177.8c31.63,2.2,59.87,15.73,73.53,40.2a8,8,0,1,0,13.73-8ZM72,96a56,56,0,1,1,56,56A56.06,56.06,0,0,1,72,96Z" />
-                      </svg>
-                      <span>Profile</span>
-                    </div>
-                    <div className="fc-card-title">{name || 'Your Profile'}</div>
-                    <div className="fc-card-sub">{role ? `${role} @ ${company || 'N/A'}` : 'Profile configured'}</div>
-                  </div>
-
-                  {/* Card 2: Attached Resume */}
-                  <div className="final-check-card">
-                    <div className="fc-card-header resume">
-                      <svg width="12" height="12" fill="currentColor" viewBox="0 0 256 256">
-                        <path d="M213.66,82.34l-56-56A8,8,0,0,0,152,24H56A16,16,0,0,0,40,40V216a16,16,0,0,0,16,16H200a16,16,0,0,0,16-16V88A8,8,0,0,0,213.66,82.34Z" />
-                      </svg>
-                      <span>Resume</span>
-                    </div>
-                    <div className="fc-card-title">
-                      {resumes.find((r) => r.id === selectedResumeId)?.name || 'Default Resume'}
-                    </div>
-                    <div className="fc-card-sub">
-                      {selectedResumeId ? '? Attached & Indexed' : 'No Resume Selected'}
-                    </div>
-                  </div>
-
-                  {/* Card 3: Preferred Coding Language */}
-                  <div className="final-check-card">
-                    <div className="fc-card-header language">
-                      <svg width="12" height="12" fill="currentColor" viewBox="0 0 256 256">
-                        <path d="M69.66,181.66l-48-48a8,8,0,0,1,0-11.32l48-48a8,8,0,0,1,11.32,11.32L39.31,128l41.67,41.66a8,8,0,0,1-11.32,11.32Zm116.68,0a8,8,0,0,0,11.32,0l48-48a8,8,0,0,0,0-11.32l-48-48a8,8,0,0,0-11.32,11.32L216.69,128l-41.67,41.66A8,8,0,0,0,186.34,181.66Zm-54.68,13.79,32-144a8,8,0,0,0-15.32-3.4l-32,144a8,8,0,0,0,15.32,3.4Z" />
-                      </svg>
-                      <span>Coding Syntax</span>
-                    </div>
-                    <div className="fc-card-title">{codingLanguage || 'Python'}</div>
-                    <div className="fc-card-sub">DSA & Solution Architecture</div>
-                  </div>
-
-                  {/* Card 4: AI Mode */}
-                  <div className="final-check-card">
-                    <div className="fc-card-header mode">
-                      <svg width="12" height="12" fill="currentColor" viewBox="0 0 256 256">
-                        <path d="M208,32H48A16,16,0,0,0,32,48V208a16,16,0,0,0,16,16H208a16,16,0,0,0,16-16V48A16,16,0,0,0,208,32ZM128,160a32,32,0,1,1,32-32A32,32,0,0,1,128,160Z" />
-                      </svg>
-                      <span>AI Mode</span>
-                    </div>
-                    <div className="fc-card-title">
-                      {autoAnswer ? '⚡ Auto-Answer Active' : '👆 Manual Trigger'}
-                    </div>
-                    <div className="fc-card-sub">
-                      {autoAnswer ? 'Instant automatic responses' : 'Press hotkey for answers'}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Lower Section: Global Hotkeys Control Panel */}
-                <div className="final-check-shortcuts-panel">
-                  <div className="fc-shortcuts-header">
-                    <span>⌨️ Overlay Shortcuts & Controls</span>
-                    <span style={{ fontSize: '9.5px', color: '#64748b' }}>Active During Live Interview</span>
-                  </div>
-
-                  <div className="fc-shortcuts-grid-2col">
-                    <ShortcutTeleprompterCard
-                      icon="👻"
-                      title="Disappear Mode"
-                      keyLabel="Ctrl+B"
-                      keyColor="purple"
-                      desc="Instant stealth toggle — hides overlay window from screen immediately during live camera checks & screen sharing"
-                    />
-                    <ShortcutTeleprompterCard
-                      icon="🛡️"
-                      title="Stealth Protection"
-                      keyLabel="Ctrl+N"
-                      keyColor="blue"
-                      desc="Hardware-level screen protection shield — prevents Zoom, Teams, and Google Meet from recording or capturing this window"
-                    />
-                    <ShortcutTeleprompterCard
-                      icon="🎙️"
-                      title="Speech Audio"
-                      keyLabel="Ctrl+Space"
-                      keyColor="emerald"
-                      desc="Real-time dual audio capture — listens to interviewer questions from system audio or microphone and automatically transcribes"
-                    />
-                    <ShortcutTeleprompterCard
-                      icon="📸"
-                      title="Screen OCR Scan"
-                      keyLabel="Ctrl+S"
-                      keyColor="amber"
-                      desc="AI vision screen grabber — instantly analyzes coding challenges, diagrams, and technical interview questions from your screen"
-                    />
-                    <ShortcutTeleprompterCard
-                      icon="🤖"
-                      title="Auto-Answer Mode"
-                      keyLabel="Ctrl+A"
-                      keyColor="pink"
-                      desc="Hands-free intelligent AI engine — automatically detects completed questions and generates context-aware answers without manual keypresses"
-                    />
-                    <ShortcutTeleprompterCard
-                      icon="🔍"
-                      title="Scroll & Zoom"
-                      keyLabel={
-                        <div style={{ display: 'flex', gap: '3px' }}>
-                          <span className="fc-sc-key slate">⇅</span>
-                          <span className="fc-sc-key slate">Ctrl±</span>
-                        </div>
-                      }
-                      keyColor="slate"
-                      desc="Quick reading navigation — use up/down arrow keys to scroll through AI answers and Ctrl +/- to adjust font scale dynamically"
-                    />
-                  </div>
-                </div>
-
+              <div className="setup-step fade-in">
+                <FinalCheck
+                  name={name}
+                  role={role}
+                  company={company}
+                  resumeName={resumes.find((r) => r.id === selectedResumeId)?.name ?? null}
+                  resumeChars={resumes.find((r) => r.id === selectedResumeId)?.text.length ?? null}
+                  materialTitle={kbs.find((k) => k.id === activeKbId)?.title ?? null}
+                  aiSource={aiSource}
+                  ownConnected={[chatgptStatus, claudeStatus, geminiStatus, glmStatus].filter((s) => s === 'connected').length}
+                  ownLocked={!hasByokAccess}
+                  languages={responseLanguages.map((c) => languageLabel(c))}
+                  codingLanguage={codingLanguage}
+                  autoAnswer={autoAnswer}
+                  onEdit={(target) => setStep(target)}
+                />
                 {error && <div className="error-modern">{error}</div>}
               </div>
             )}
 
             {(step as any) === 'ai_source' && (
               <div className="setup-step fade-in">
-                <div className="step-body ai-source-page">
-                {/* -- 2. Mode Selection: Dual Interactive Modern Cards -- */}
-                <div className="ai-modes-grid">
-                  {/* Option 1: Zyro AI Gateway */}
-                  <div
-                    className={`ai-mode-card ${aiSource === 'gateway' ? 'selected-gateway' : ''}`}
-                    onClick={() => {
-                      setAiSource('gateway')
-                      localStorage.setItem('zyro_ai_source', 'gateway')
-                    }}
-                  >
-                    <div className="ai-mode-pop-badge rec">
-                      <span className="ai-pop-dot" />
-                      Recommended
-                    </div>
-
-                    <div className="ai-mode-top">
-                      <div className="ai-mode-header-left">
-                        <div className="ai-mode-icon-wrap" style={{ background: 'rgba(139,92,246,0.15)', borderColor: 'rgba(167,139,250,0.3)' }}>
-                          <img src={zyroLogo} alt="Zyro Gateway" />
-                        </div>
-                        <div className="ai-mode-info-col">
-                          <div className="ai-mode-title-row">
-                            <span className="ai-mode-name">Zyro AI Gateway</span>
-                          </div>
-                          <p className="ai-mode-subtext">Fast cloud cluster · Instant streaming</p>
-                        </div>
-                      </div>
-                      <div className="ai-mode-radio">
-                        {aiSource === 'gateway' && (
-                          <svg width="9" height="9" viewBox="0 0 256 256" fill="white">
-                            <path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z" />
-                          </svg>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="ai-mode-models-preview">
-                      <div className="ai-stacked-avatars">
-                        <div className="ai-stacked-avatar-item" style={{ background: 'linear-gradient(135deg,#06b6d4,#3b82f6)', color: '#fff', fontSize: '7px', fontWeight: 800 }} title="GLM 5.3">
-                          GLM
-                        </div>
-                        <div className="ai-stacked-avatar-item" title="GPT 5.5">
-                          <img src={openaiLogo} alt="OpenAI" />
-                        </div>
-                        <div className="ai-stacked-avatar-item" title="Claude Opus 4.8">
-                          <img src={claudeLogo} alt="Claude" />
-                        </div>
-                        <div className="ai-stacked-avatar-item" title="Gemini 3.8 Flash">
-                          <img src={geminiLogo} alt="Gemini" />
-                        </div>
-                      </div>
-                      <span className="ai-models-tag-text">GLM 5.3 · GPT 5.5 · Opus 4.8 · Gemini 3.8</span>
-                    </div>
-                  </div>
-
-                  {/* Option 2: Connect Personal Accounts */}
-                  <div
-                    className={`ai-mode-card ${aiSource === 'own_account' ? 'selected-own' : ''}`}
-                    style={{ 
-                      transition: 'all 0.3s ease',
-                      position: 'relative'
-                    }}
-                    onClick={() => {
-                      if (!hasByokAccess) {
-                        setShowByokPaywall(true)
-                        return
-                      }
-                      setAiSource('own_account')
-                      localStorage.setItem('zyro_ai_source', 'own_account')
-                    }}
-                  >
-                    <div className="ai-mode-pop-badge direct">
-                      <span className="ai-pop-dot" />
-                      Direct
-                    </div>
-
-                    {/* Locked overlay — centered lock icon + blur */}
-                    {!hasByokAccess && (
-                      <div style={{
-                        position: 'absolute', inset: 0, zIndex: 2,
-                        backdropFilter: 'blur(3px)',
-                        WebkitBackdropFilter: 'blur(3px)',
-                        background: 'rgba(10, 6, 20, 0.45)',
-                        borderRadius: 'inherit',
-                        display: 'flex', flexDirection: 'column',
-                        alignItems: 'center', justifyContent: 'center',
-                        gap: '6px',
-                        cursor: 'pointer',
-                        transition: 'all 0.3s ease'
-                      }}>
-                        <div style={{
-                          width: '36px', height: '36px',
-                          borderRadius: '50%',
-                          background: 'rgba(139,92,246,0.18)',
-                          border: '1.5px solid rgba(139,92,246,0.45)',
-                          display: 'flex', alignItems: 'center', justifyContent: 'center',
-                          boxShadow: '0 0 16px rgba(139,92,246,0.25)'
-                        }}>
-                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#c4b5fd" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-                            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                          </svg>
-                        </div>
-                        <span style={{ fontSize: '10px', fontWeight: 700, color: '#c4b5fd', letterSpacing: '0.5px' }}>Tap to Unlock</span>
-                      </div>
-                    )}
-
-                    <div className="ai-mode-top" style={{ opacity: !hasByokAccess ? 0.4 : 1 }}>
-                      <div className="ai-mode-header-left">
-                        <div className="ai-mode-icon-wrap" style={{ background: 'rgba(16,185,129,0.12)', borderColor: 'rgba(52,211,153,0.3)' }}>
-                          <div style={{ display: 'flex', alignItems: 'center' }}>
-                            <img src={openaiLogo} alt="OpenAI" style={{ width: 12, height: 12, marginRight: -3 }} />
-                            <img src={claudeLogo} alt="Claude" style={{ width: 12, height: 12 }} />
-                          </div>
-                        </div>
-                        <div className="ai-mode-info-col">
-                          <div className="ai-mode-title-row">
-                            <span className="ai-mode-name">Use Own Accounts</span>
-                          </div>
-                          <p className="ai-mode-subtext">Connect ChatGPT, Claude, Gemini or GLM</p>
-                        </div>
-                      </div>
-                      <div className="ai-mode-radio">
-                        {!hasByokAccess ? null : aiSource === 'own_account' && (
-                          <svg width="9" height="9" viewBox="0 0 256 256" fill="white">
-                            <path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z" />
-                          </svg>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="ai-mode-models-preview" style={{ opacity: !hasByokAccess ? 0.4 : 1 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', width: '100%', overflow: 'hidden' }}>
-                        <span className="ai-own-status-item" style={{ color: chatgptStatus === 'connected' ? '#4ade80' : '#94a3b8' }}>
-                          <span style={{ width: 5, height: 5, borderRadius: '50%', background: chatgptStatus === 'connected' ? '#22c55e' : '#64748b' }} />
-                          ChatGPT: {chatgptStatus === 'connected' ? 'Connected' : 'Not Linked'}
-                        </span>
-                        <span style={{ color: 'rgba(255,255,255,0.15)', fontSize: '9px' }}>·</span>
-                        <span className="ai-own-status-item" style={{ color: claudeStatus === 'connected' ? '#4ade80' : '#94a3b8' }}>
-                          <span style={{ width: 5, height: 5, borderRadius: '50%', background: claudeStatus === 'connected' ? '#22c55e' : '#64748b' }} />
-                          Claude: {claudeStatus === 'connected' ? 'Connected' : 'Not Linked'}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* -- 3. Detail View: Gateway Active Showcase -- */}
-                {aiSource === 'gateway' && (
-                  <div className="ai-gateway-showcase">
-                    <div className="ai-gateway-meta-bar">
-                      <div className="ai-gw-meta-left">
-                        <span className="ai-gw-indicator-radar" />
-                        <span className="ai-gw-meta-title">Gateway Cluster Active</span>
-                      </div>
-                      <div className="ai-gw-latency-chip">
-                        <svg width="10" height="10" fill="currentColor" viewBox="0 0 256 256">
-                          <path d="M232,104H136V24a8,8,0,0,0-13.66-5.66l-96,96a8,8,0,0,0,5.66,13.66H128v80a8,8,0,0,0,13.66,5.66l96-96A8,8,0,0,0,232,104Z" />
-                        </svg>
-                        <span>~380ms Latency · Auto-Routing</span>
-                      </div>
-                    </div>
-
-                    <div style={{ fontSize: '10px', color: '#94a3b8', lineHeight: 1.35 }}>
-                      Live interview questions & screen code are dynamically routed across 4 flagship models:
-                    </div>
-
-                    <div className="ai-gw-models-grid">
-                      {/* 1. GLM 5.3 */}
-                      <div className="ai-gw-model-card glm">
-                        <div className="ai-gw-model-header">
-                          <div className="ai-gw-model-left">
-                            <div className="ai-gw-model-icon-box glm">
-                              GLM
-                            </div>
-                            <span className="ai-gw-model-name">GLM 5.3</span>
-                          </div>
-                          <span className="ai-gw-model-pill cyan">Logic & Speed</span>
-                        </div>
-                        <p className="ai-gw-model-desc">
-                          Ultra-fast reasoning engine for rapid logic evaluation & question decomposition.
-                        </p>
-                      </div>
-
-                      {/* 2. GPT 5.5 */}
-                      <div className="ai-gw-model-card gpt">
-                        <div className="ai-gw-model-header">
-                          <div className="ai-gw-model-left">
-                            <div className="ai-gw-model-icon-box gpt">
-                              <img src={openaiLogo} alt="OpenAI" className="ai-gw-model-img" />
-                            </div>
-                            <span className="ai-gw-model-name">GPT 5.5</span>
-                          </div>
-                          <span className="ai-gw-model-pill emerald">DSA & Design</span>
-                        </div>
-                        <p className="ai-gw-model-desc">
-                          Deep algorithmic synthesis, data structures & system architecture generation.
-                        </p>
-                      </div>
-
-                      {/* 3. Claude Opus 4.8 */}
-                      <div className="ai-gw-model-card claude">
-                        <div className="ai-gw-model-header">
-                          <div className="ai-gw-model-left">
-                            <div className="ai-gw-model-icon-box claude">
-                              <img src={claudeLogo} alt="Claude" className="ai-gw-model-img" />
-                            </div>
-                            <span className="ai-gw-model-name">Claude Opus 4.8</span>
-                          </div>
-                          <span className="ai-gw-model-pill amber">Precision</span>
-                        </div>
-                        <p className="ai-gw-model-desc">
-                          Top-tier coding accuracy, rigorous edge-case analysis & clean production code.
-                        </p>
-                      </div>
-
-                      {/* 4. Gemini 3.8 Flash */}
-                      <div className="ai-gw-model-card gemini">
-                        <div className="ai-gw-model-header">
-                          <div className="ai-gw-model-left">
-                            <div className="ai-gw-model-icon-box gemini">
-                              <img src={geminiLogo} alt="Gemini" className="ai-gw-model-img" />
-                            </div>
-                            <span className="ai-gw-model-name">Gemini 3.8 Flash</span>
-                          </div>
-                          <span className="ai-gw-model-pill blue">Vision & Audio</span>
-                        </div>
-                        <p className="ai-gw-model-desc">
-                          Sub-400ms real-time vision OCR screen reading & conversational audio.
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="ai-gw-footer-banner">
-                      <div className="ai-gw-footer-item">
-                        <svg width="11" height="11" fill="#a78bfa" viewBox="0 0 256 256">
-                          <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm45.66,85.66-56,56a8,8,0,0,1-11.32,0l-24-24a8,8,0,0,1,11.32-11.32L112,148.69l50.34-50.35a8,8,0,0,1,11.32,11.32Z" />
-                        </svg>
-                        <span>Auto-routes between GLM 5.3, GPT 5.5, Opus 4.8 & Gemini 3.8</span>
-                      </div>
-                      <span style={{ fontSize: '8.5px', color: '#6ee7b7', fontWeight: 600 }}>0 Setup Required</span>
-                    </div>
-                  </div>
-                )}
-
-                {/* -- 4. Detail View: Own Account Provider Cards -- */}
-                {aiSource === 'own_account' && (
-                  <div className="ai-providers-container">
-                    {/* ChatGPT Card */}
-                    <div className={`ai-provider-card chatgpt ${chatgptStatus === 'connected' ? 'connected' : ''}`}>
-                      <div
-                        className="ai-provider-header"
-                        onClick={() => setChatgptExpanded((v) => !v)}
-                      >
-                        <div className="ai-provider-logo-box chatgpt">
-                          <img src={openaiLogo} alt="OpenAI" className="ai-provider-brand-img" />
-                        </div>
-                        <div className="ai-provider-details">
-                          <div className="ai-provider-title-row">
-                            <span className="ai-provider-name">ChatGPT</span>
-                            <span className="ai-provider-model-tag">GPT-5 · GPT-4o</span>
-                            <span className={`ai-status-pill-badge ${chatgptStatus}`}>
-                              {chatgptStatus === 'connected' ? (
-                                <>
-                                  <svg width="12" height="12" fill="currentColor" viewBox="0 0 256 256">
-                                    <path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z" />
-                                  </svg>
-                                  Session Active
-                                </>
-                              ) : chatgptStatus === 'checking' ? (
-                                <>
-                                  <svg className="animate-spin" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ animation: 'spin 1s linear infinite' }}><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
-                                  Validating...
-                                </>
-                              ) : chatgptStatus === 'expired' ? (
-                                <>
-                                  <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#ef4444' }} />
-                                  Session expired
-                                </>
-                              ) : (
-                                <>
-                                  <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#64748b' }} />
-                                  Not Linked
-                                </>
-                              )}
-                            </span>
-                          </div>
-                          <p className="ai-provider-sub">Provides ChatGPT responses — works with free &amp; Plus accounts.</p>
-                        </div>
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          width="16"
-                          height="16"
-                          fill="#94a3b8"
-                          viewBox="0 0 256 256"
-                          style={{
-                            transform: chatgptExpanded ? 'rotate(180deg)' : 'rotate(0deg)',
-                            transition: 'transform 0.25s',
-                            flexShrink: 0
-                          }}
-                        >
-                          <path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80a8,8,0,0,1,11.32-11.32L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z" />
-                        </svg>
-                      </div>
-
-                      {chatgptExpanded && (
-                        <div className="ai-provider-body">
-                          <div className="ai-provider-steps-box">
-                            <div className="ai-provider-step-line">
-                              <span className="ai-step-num">1</span>
-                              <span>Click <strong>Login with ChatGPT</strong> below to open the secure native login browser window.</span>
-                            </div>
-                            <div className="ai-provider-step-line">
-                              <span className="ai-step-num">2</span>
-                              <span>Sign into your OpenAI account (free or Plus account supported).</span>
-                            </div>
-                            <div className="ai-provider-step-line">
-                              <span className="ai-step-num">3</span>
-                              <span>Zyro securely encrypts your session tokens locally. No passwords or credentials are ever stored remotely.</span>
-                            </div>
-                          </div>
-
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                            <a
-                              href="#"
-                              onClick={(e) => {
-                                e.preventDefault()
-                                window.api.openExternal('https://chatgpt.com')
-                              }}
-                              className="ai-external-link"
-                            >
-                              <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="currentColor" viewBox="0 0 256 256">
-                                <path d="M224,104a8,8,0,0,1-16,0V79.32l-82.34,82.34a8,8,0,0,1-11.32-11.32L196.68,68H168a8,8,0,0,1,0-16h48a8,8,0,0,1,8,8Zm-40,24a8,8,0,0,0-8,8v72H48V80h72a8,8,0,0,0,0-16H48A16,16,0,0,0,32,80V208a16,16,0,0,0,16,16H176a16,16,0,0,0,16-16V136A8,8,0,0,0,184,128Z" />
-                              </svg>
-                              <span>Open chatgpt.com</span>
-                            </a>
-                            <span style={{ fontSize: '11px', color: '#64748b' }}>Session validity: ~30 days</span>
-                          </div>
-
-                          <div className="ai-provider-actions">
-                            <button
-                              type="button"
-                              disabled={providerLoading === 'chatgpt'}
-                              onClick={async () => {
-                                setProviderLoading('chatgpt')
-                                setChatgptStatus('checking')
-                                try {
-                                  const res = await window.api.openProviderLogin('chatgpt')
-                                  setChatgptStatus(res.connected ? 'connected' : 'disconnected')
-                                } catch {
-                                  setChatgptStatus('disconnected')
-                                } finally {
-                                  setProviderLoading(null)
-                                }
-                              }}
-                              className={`ai-connect-btn chatgpt ${chatgptStatus === 'connected' ? 'reconnect' : ''}`}
-                            >
-                              {providerLoading === 'chatgpt' ? (
-                                <>
-                                  <svg className="animate-spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ animation: 'spin 1s linear infinite' }}><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
-                                  <span>Connecting to ChatGPT...</span>
-                                </>
-                              ) : chatgptStatus === 'connected' ? (
-                                <>
-                                  <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 256 256">
-                                    <path d="M224,128a96,96,0,0,1-96,96,95.53,95.53,0,0,1-67.88-28.12,8,8,0,0,1,11.32-11.32A79.58,79.58,0,0,0,128,208a80,80,0,1,0-77.94-98.39,8,8,0,0,1-15.65-3.22A96,96,0,1,1,224,128ZM48,128a8,8,0,0,0-8-8H16a8,8,0,0,0,0,16H40A8,8,0,0,0,48,128Z" />
-                                  </svg>
-                                  <span>Reconnect / Refresh Session</span>
-                                </>
-                              ) : (
-                                <>
-                                  <img src={openaiLogo} alt="OpenAI" style={{ width: 16, height: 16, objectFit: 'contain' }} />
-                                  <span>Login with ChatGPT</span>
-                                </>
-                              )}
-                            </button>
-
-                            {chatgptStatus === 'connected' && (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await window.api.disconnectProvider('chatgpt')
-                                  setChatgptStatus('disconnected')
-                                }}
-                                className="ai-disconnect-btn"
-                              >
-                                <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" fill="currentColor" viewBox="0 0 256 256">
-                                  <path d="M216,48H176V40a24,24,0,0,0-24-24H104A24,24,0,0,0,80,40v8H40a8,8,0,0,0,0,16h8V208a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16V64h8a8,8,0,0,0,0-16ZM96,40a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96Zm96,168H64V64H192ZM112,104v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Zm48,0v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Z" />
-                                </svg>
-                                <span>Disconnect</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Claude Card */}
-                    <div className={`ai-provider-card claude ${claudeStatus === 'connected' ? 'connected' : ''}`}>
-                      <div
-                        className="ai-provider-header"
-                        onClick={() => setClaudeExpanded((v) => !v)}
-                      >
-                        <div className="ai-provider-logo-box claude">
-                          <img src={claudeLogo} alt="Claude" className="ai-provider-brand-img" />
-                        </div>
-                        <div className="ai-provider-details">
-                          <div className="ai-provider-title-row">
-                            <span className="ai-provider-name">Claude</span>
-                            <span className="ai-provider-model-tag">Sonnet 5 · Sonnet 3.5</span>
-                            <span className={`ai-status-pill-badge ${claudeStatus}`}>
-                              {claudeStatus === 'connected' ? (
-                                <>
-                                  <svg width="12" height="12" fill="currentColor" viewBox="0 0 256 256">
-                                    <path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z" />
-                                  </svg>
-                                  Session Active
-                                </>
-                              ) : claudeStatus === 'checking' ? (
-                                <>
-                                  <svg className="animate-spin" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ animation: 'spin 1s linear infinite' }}><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
-                                  Validating...
-                                </>
-                              ) : claudeStatus === 'expired' ? (
-                                <>
-                                  <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#ef4444' }} />
-                                  Session expired
-                                </>
-                              ) : (
-                                <>
-                                  <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#64748b' }} />
-                                  Not Linked
-                                </>
-                              )}
-                            </span>
-                          </div>
-                          <p className="ai-provider-sub">Provides Claude responses — works with free &amp; Pro accounts.</p>
-                        </div>
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          width="16"
-                          height="16"
-                          fill="#94a3b8"
-                          viewBox="0 0 256 256"
-                          style={{
-                            transform: claudeExpanded ? 'rotate(180deg)' : 'rotate(0deg)',
-                            transition: 'transform 0.25s',
-                            flexShrink: 0
-                          }}
-                        >
-                          <path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80a8,8,0,0,1,11.32-11.32L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z" />
-                        </svg>
-                      </div>
-
-                      {claudeExpanded && (
-                        <div className="ai-provider-body">
-                          <div className="ai-provider-steps-box">
-                            <div className="ai-provider-step-line">
-                              <span className="ai-step-num">1</span>
-                              <span>Click <strong>Login with Claude</strong> to launch Anthropic authentication.</span>
-                            </div>
-                            <div className="ai-provider-step-line">
-                              <span className="ai-step-num">2</span>
-                              <span>Authenticate with your Anthropic account (free or Pro account supported).</span>
-                            </div>
-                            <div className="ai-provider-step-line">
-                              <span className="ai-step-num">3</span>
-                              <span>Cookies remain strictly confined to your local desktop client and auto-refresh.</span>
-                            </div>
-                          </div>
-
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                            <a
-                              href="#"
-                              onClick={(e) => {
-                                e.preventDefault()
-                                window.api.openExternal('https://claude.ai')
-                              }}
-                              className="ai-external-link"
-                            >
-                              <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="currentColor" viewBox="0 0 256 256">
-                                <path d="M224,104a8,8,0,0,1-16,0V79.32l-82.34,82.34a8,8,0,0,1-11.32-11.32L196.68,68H168a8,8,0,0,1,0-16h48a8,8,0,0,1,8,8Zm-40,24a8,8,0,0,0-8,8v72H48V80h72a8,8,0,0,0,0-16H48A16,16,0,0,0,32,80V208a16,16,0,0,0,16,16H176a16,16,0,0,0,16-16V136A8,8,0,0,0,184,128Z" />
-                              </svg>
-                              <span>Open claude.ai</span>
-                            </a>
-                            <span style={{ fontSize: '11px', color: '#64748b' }}>Session validity: ~30 days</span>
-                          </div>
-
-                          <div className="ai-provider-actions">
-                            <button
-                              type="button"
-                              disabled={providerLoading === 'claude'}
-                              onClick={async () => {
-                                setProviderLoading('claude')
-                                setClaudeStatus('checking')
-                                try {
-                                  const res = await window.api.openProviderLogin('claude')
-                                  setClaudeStatus(res.connected ? 'connected' : 'disconnected')
-                                } catch {
-                                  setClaudeStatus('disconnected')
-                                } finally {
-                                  setProviderLoading(null)
-                                }
-                              }}
-                              className={`ai-connect-btn claude ${claudeStatus === 'connected' ? 'reconnect' : ''}`}
-                            >
-                              {providerLoading === 'claude' ? (
-                                <>
-                                  <svg className="animate-spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ animation: 'spin 1s linear infinite' }}><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
-                                  <span>Connecting to Claude...</span>
-                                </>
-                              ) : claudeStatus === 'connected' ? (
-                                <>
-                                  <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 256 256">
-                                    <path d="M224,128a96,96,0,0,1-96,96,95.53,95.53,0,0,1-67.88-28.12,8,8,0,0,1,11.32-11.32A79.58,79.58,0,0,0,128,208a80,80,0,1,0-77.94-98.39,8,8,0,0,1-15.65-3.22A96,96,0,1,1,224,128ZM48,128a8,8,0,0,0-8-8H16a8,8,0,0,0,0,16H40A8,8,0,0,0,48,128Z" />
-                                  </svg>
-                                  <span>Reconnect / Refresh Session</span>
-                                </>
-                              ) : (
-                                <>
-                                  <img src={claudeLogo} alt="Claude" style={{ width: 16, height: 16, objectFit: 'contain' }} />
-                                  <span>Login with Claude</span>
-                                </>
-                              )}
-                            </button>
-
-                            {claudeStatus === 'connected' && (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await window.api.disconnectProvider('claude')
-                                  setClaudeStatus('disconnected')
-                                }}
-                                className="ai-disconnect-btn"
-                              >
-                                <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" fill="currentColor" viewBox="0 0 256 256">
-                                  <path d="M216,48H176V40a24,24,0,0,0-24-24H104A24,24,0,0,0,80,40v8H40a8,8,0,0,0,0,16h8V208a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16V64h8a8,8,0,0,0,0-16ZM96,40a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96Zm96,168H64V64H192ZM112,104v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Zm48,0v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Z" />
-                                </svg>
-                                <span>Disconnect</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Gemini Card */}
-                    <div className={`ai-provider-card gemini ${geminiStatus === 'connected' ? 'connected' : ''}`}>
-                      <div
-                        className="ai-provider-header"
-                        onClick={() => setGeminiExpanded((v) => !v)}
-                      >
-                        <div className="ai-provider-logo-box gemini">
-                          {/* Google Gemini "G" mark */}
-                          <svg width="22" height="22" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <path d="M24 4C12.954 4 4 12.954 4 24s8.954 20 20 20 20-8.954 20-20S35.046 4 24 4z" fill="url(#gGradient)"/>
-                            <defs>
-                              <linearGradient id="gGradient" x1="4" y1="4" x2="44" y2="44" gradientUnits="userSpaceOnUse">
-                                <stop stopColor="#4285F4"/>
-                                <stop offset="0.33" stopColor="#34A853"/>
-                                <stop offset="0.66" stopColor="#FBBC04"/>
-                                <stop offset="1" stopColor="#EA4335"/>
-                              </linearGradient>
-                            </defs>
-                            <text x="50%" y="54%" dominantBaseline="middle" textAnchor="middle" fill="white" fontSize="20" fontWeight="700" fontFamily="Google Sans, Roboto, sans-serif">G</text>
-                          </svg>
-                        </div>
-                        <div className="ai-provider-details">
-                          <div className="ai-provider-title-row">
-                            <span className="ai-provider-name">Gemini</span>
-                            <span className="ai-provider-model-tag">2.0 Flash · 1.5 Pro</span>
-                            <span className={`ai-status-pill-badge ${geminiStatus}`}>
-                              {geminiStatus === 'connected' ? (
-                                <>
-                                  <svg width="12" height="12" fill="currentColor" viewBox="0 0 256 256">
-                                    <path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z" />
-                                  </svg>
-                                  Session Active
-                                </>
-                              ) : geminiStatus === 'checking' ? (
-                                <>
-                                  <svg className="animate-spin" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ animation: 'spin 1s linear infinite' }}><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
-                                  Validating...
-                                </>
-                              ) : geminiStatus === 'expired' ? (
-                                <>
-                                  <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#ef4444' }} />
-                                  Session expired
-                                </>
-                              ) : (
-                                <>
-                                  <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#64748b' }} />
-                                  Not Linked
-                                </>
-                              )}
-                            </span>
-                          </div>
-                          <p className="ai-provider-sub">Provides Gemini responses — works with standard Google accounts.</p>
-                        </div>
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          width="16"
-                          height="16"
-                          fill="#94a3b8"
-                          viewBox="0 0 256 256"
-                          style={{
-                            transform: geminiExpanded ? 'rotate(180deg)' : 'rotate(0deg)',
-                            transition: 'transform 0.25s',
-                            flexShrink: 0
-                          }}
-                        >
-                          <path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80a8,8,0,0,1,11.32-11.32L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z" />
-                        </svg>
-                      </div>
-
-                      {geminiExpanded && (
-                        <div className="ai-provider-body">
-                          <div className="ai-provider-steps-box">
-                            <div className="ai-provider-step-line">
-                              <span className="ai-step-num">1</span>
-                              <span>Click <strong>Login with Gemini</strong> to launch Google authentication.</span>
-                            </div>
-                            <div className="ai-provider-step-line">
-                              <span className="ai-step-num">2</span>
-                              <span>Sign in with your Google account (works with free Google accounts).</span>
-                            </div>
-                            <div className="ai-provider-step-line">
-                              <span className="ai-step-num">3</span>
-                              <span>Cookies remain strictly confined to your local desktop client and auto-refresh.</span>
-                            </div>
-                          </div>
-
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                            <a
-                              href="#"
-                              onClick={(e) => {
-                                e.preventDefault()
-                                window.api.openExternal('https://gemini.google.com')
-                              }}
-                              className="ai-external-link"
-                            >
-                              <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="currentColor" viewBox="0 0 256 256">
-                                <path d="M224,104a8,8,0,0,1-16,0V79.32l-82.34,82.34a8,8,0,0,1-11.32-11.32L196.68,68H168a8,8,0,0,1,0-16h48a8,8,0,0,1,8,8Zm-40,24a8,8,0,0,0-8,8v72H48V80h72a8,8,0,0,0,0-16H48A16,16,0,0,0,32,80V208a16,16,0,0,0,16,16H176a16,16,0,0,0,16-16V136A8,8,0,0,0,184,128Z" />
-                              </svg>
-                              <span>Open gemini.google.com</span>
-                            </a>
-                            <span style={{ fontSize: '11px', color: '#64748b' }}>Session validity: ~1–7 days (Google refreshes frequently)</span>
-                          </div>
-
-                          <div className="ai-provider-actions">
-                            <button
-                              type="button"
-                              disabled={providerLoading === 'gemini'}
-                              onClick={async () => {
-                                setProviderLoading('gemini')
-                                setGeminiStatus('checking')
-                                try {
-                                  const res = await window.api.openProviderLogin('gemini')
-                                  setGeminiStatus(res.connected ? 'connected' : 'disconnected')
-                                } catch {
-                                  setGeminiStatus('disconnected')
-                                } finally {
-                                  setProviderLoading(null)
-                                }
-                              }}
-                              className={`ai-connect-btn gemini ${geminiStatus === 'connected' ? 'reconnect' : ''}`}
-                            >
-                              {providerLoading === 'gemini' ? (
-                                <>
-                                  <svg className="animate-spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ animation: 'spin 1s linear infinite' }}><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
-                                  <span>Connecting to Gemini...</span>
-                                </>
-                              ) : geminiStatus === 'connected' ? (
-                                <>
-                                  <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 256 256">
-                                    <path d="M224,128a96,96,0,0,1-96,96,95.53,95.53,0,0,1-67.88-28.12,8,8,0,0,1,11.32-11.32A79.58,79.58,0,0,0,128,208a80,80,0,1,0-77.94-98.39,8,8,0,0,1-15.65-3.22A96,96,0,1,1,224,128ZM48,128a8,8,0,0,0-8-8H16a8,8,0,0,0,0,16H40A8,8,0,0,0,48,128Z" />
-                                  </svg>
-                                  <span>Reconnect / Refresh Session</span>
-                                </>
-                              ) : (
-                                <>
-                                  <svg width="14" height="14" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
-                                    <path d="M24 4C12.954 4 4 12.954 4 24s8.954 20 20 20 20-8.954 20-20S35.046 4 24 4z" fill="#4285F4"/>
-                                    <text x="50%" y="54%" dominantBaseline="middle" textAnchor="middle" fill="white" fontSize="20" fontWeight="700" fontFamily="sans-serif">G</text>
-                                  </svg>
-                                  <span>Login with Gemini</span>
-                                </>
-                              )}
-                            </button>
-
-                            {geminiStatus === 'connected' && (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await window.api.disconnectProvider('gemini')
-                                  setGeminiStatus('disconnected')
-                                }}
-                                className="ai-disconnect-btn"
-                              >
-                                <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" fill="currentColor" viewBox="0 0 256 256">
-                                  <path d="M216,48H176V40a24,24,0,0,0-24-24H104A24,24,0,0,0,80,40v8H40a8,8,0,0,0,0,16h8V208a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16V64h8a8,8,0,0,0,0-16ZM96,40a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96Zm96,168H64V64H192ZM112,104v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Zm48,0v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Z" />
-                                </svg>
-                                <span>Disconnect</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* GLM (Z.ai) Card */}
-                    <div className={`ai-provider-card glm ${glmStatus === 'connected' ? 'connected' : ''}`}>
-                      <div
-                        className="ai-provider-header"
-                        onClick={() => setGlmExpanded((v) => !v)}
-                      >
-                        <div className="ai-provider-logo-box glm">
-                          {/* Z.ai mark */}
-                          <svg width="22" height="22" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <rect x="4" y="4" width="40" height="40" rx="11" fill="url(#glmGradient)"/>
-                            <defs>
-                              <linearGradient id="glmGradient" x1="4" y1="4" x2="44" y2="44" gradientUnits="userSpaceOnUse">
-                                <stop stopColor="#4F7CFF"/>
-                                <stop offset="1" stopColor="#9A5CFF"/>
-                              </linearGradient>
-                            </defs>
-                            <text x="50%" y="54%" dominantBaseline="middle" textAnchor="middle" fill="white" fontSize="18" fontWeight="700" fontFamily="Inter, Roboto, sans-serif">Z</text>
-                          </svg>
-                        </div>
-                        <div className="ai-provider-details">
-                          <div className="ai-provider-title-row">
-                            <span className="ai-provider-name">GLM</span>
-                            <span className="ai-provider-model-tag">GLM-4.6 · 4.6V</span>
-                            <span className={`ai-status-pill-badge ${glmStatus}`}>
-                              {glmStatus === 'connected' ? (
-                                <>
-                                  <svg width="12" height="12" fill="currentColor" viewBox="0 0 256 256">
-                                    <path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z" />
-                                  </svg>
-                                  Session Active
-                                </>
-                              ) : glmStatus === 'checking' ? (
-                                <>
-                                  <svg className="animate-spin" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ animation: 'spin 1s linear infinite' }}><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
-                                  Validating...
-                                </>
-                              ) : glmStatus === 'expired' ? (
-                                <>
-                                  <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#ef4444' }} />
-                                  Session expired
-                                </>
-                              ) : (
-                                <>
-                                  <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#64748b' }} />
-                                  Not Linked
-                                </>
-                              )}
-                            </span>
-                          </div>
-                          <p className="ai-provider-sub">Provides GLM responses — works with free &amp; paid Z.ai accounts.</p>
-                        </div>
-                        {/* @@GLMCARD2@@ */}
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          width="16"
-                          height="16"
-                          fill="#94a3b8"
-                          viewBox="0 0 256 256"
-                          style={{
-                            transform: glmExpanded ? 'rotate(180deg)' : 'rotate(0deg)',
-                            transition: 'transform 0.25s',
-                            flexShrink: 0
-                          }}
-                        >
-                          <path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80a8,8,0,0,1,11.32-11.32L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z" />
-                        </svg>
-                      </div>
-
-                      {glmExpanded && (
-                        <div className="ai-provider-body">
-                          <div className="ai-provider-steps-box">
-                            <div className="ai-provider-step-line">
-                              <span className="ai-step-num">1</span>
-                              <span>Click <strong>Login with GLM</strong> to open Z.ai authentication.</span>
-                            </div>
-                            <div className="ai-provider-step-line">
-                              <span className="ai-step-num">2</span>
-                              <span>Sign in with your Z.ai account (email or Google) at chat.z.ai.</span>
-                            </div>
-                            <div className="ai-provider-step-line">
-                              <span className="ai-step-num">3</span>
-                              <span>Cookies remain strictly confined to your local desktop client and auto-refresh.</span>
-                            </div>
-                          </div>
-
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                            <a
-                              href="#"
-                              onClick={(e) => {
-                                e.preventDefault()
-                                window.api.openExternal('https://chat.z.ai/')
-                              }}
-                              className="ai-external-link"
-                            >
-                              <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="currentColor" viewBox="0 0 256 256">
-                                <path d="M224,104a8,8,0,0,1-16,0V79.32l-82.34,82.34a8,8,0,0,1-11.32-11.32L196.68,68H168a8,8,0,0,1,0-16h48a8,8,0,0,1,8,8Zm-40,24a8,8,0,0,0-8,8v72H48V80h72a8,8,0,0,0,0-16H48A16,16,0,0,0,32,80V208a16,16,0,0,0,16,16H176a16,16,0,0,0,16-16V136A8,8,0,0,0,184,128Z" />
-                              </svg>
-                              <span>Open chat.z.ai</span>
-                            </a>
-                            <span style={{ fontSize: '11px', color: '#64748b' }}>Session validity: ~7–30 days</span>
-                          </div>
-                          {/* @@GLMCARD3@@ */}
-                          <div className="ai-provider-actions">
-                            <button
-                              type="button"
-                              disabled={providerLoading === 'glm'}
-                              onClick={async () => {
-                                setProviderLoading('glm')
-                                setGlmStatus('checking')
-                                try {
-                                  const res = await window.api.openProviderLogin('glm')
-                                  setGlmStatus(res.connected ? 'connected' : 'disconnected')
-                                } catch {
-                                  setGlmStatus('disconnected')
-                                } finally {
-                                  setProviderLoading(null)
-                                }
-                              }}
-                              className={`ai-connect-btn glm ${glmStatus === 'connected' ? 'reconnect' : ''}`}
-                            >
-                              {providerLoading === 'glm' ? (
-                                <>
-                                  <svg className="animate-spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ animation: 'spin 1s linear infinite' }}><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
-                                  <span>Connecting to GLM...</span>
-                                </>
-                              ) : glmStatus === 'connected' ? (
-                                <>
-                                  <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 256 256">
-                                    <path d="M224,128a96,96,0,0,1-96,96,95.53,95.53,0,0,1-67.88-28.12,8,8,0,0,1,11.32-11.32A79.58,79.58,0,0,0,128,208a80,80,0,1,0-77.94-98.39,8,8,0,0,1-15.65-3.22A96,96,0,1,1,224,128ZM48,128a8,8,0,0,0-8-8H16a8,8,0,0,0,0,16H40A8,8,0,0,0,48,128Z" />
-                                  </svg>
-                                  <span>Reconnect / Refresh Session</span>
-                                </>
-                              ) : (
-                                <>
-                                  <svg width="14" height="14" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
-                                    <rect x="4" y="4" width="40" height="40" rx="11" fill="#5B7CFA"/>
-                                    <text x="50%" y="54%" dominantBaseline="middle" textAnchor="middle" fill="white" fontSize="18" fontWeight="700" fontFamily="sans-serif">Z</text>
-                                  </svg>
-                                  <span>Login with GLM</span>
-                                </>
-                              )}
-                            </button>
-                            {/* @@GLMCARD4@@ */}
-                            {glmStatus === 'connected' && (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await window.api.disconnectProvider('glm')
-                                  setGlmStatus('disconnected')
-                                }}
-                                className="ai-disconnect-btn"
-                              >
-                                <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" fill="currentColor" viewBox="0 0 256 256">
-                                  <path d="M216,48H176V40a24,24,0,0,0-24-24H104A24,24,0,0,0,80,40v8H40a8,8,0,0,0,0,16h8V208a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16V64h8a8,8,0,0,0,0-16ZM96,40a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96Zm96,168H64V64H192ZM112,104v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Zm48,0v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Z" />
-                                </svg>
-                                <span>Disconnect</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-
-                    {/* Security & Token Lifespan Info */}
-                    <div className="ai-security-callout">
-                      <div className="ai-security-icon-wrap">
-                        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 256 256">
-                          <path d="M208,80H176V56a48,48,0,0,0-96,0V80H48A16,16,0,0,0,32,96V208a16,16,0,0,0,16,16H208a16,16,0,0,0,16-16V96A16,16,0,0,0,208,80ZM96,56a32,32,0,0,1,64,0V80H96ZM208,208H48V96H208V208Zm-80-64a16,16,0,0,0-16,16v16a16,16,0,0,0,32,0V160A16,16,0,0,0,128,144Z" />
-                        </svg>
-                      </div>
-                      <div className="ai-security-content">
-                        <div className="ai-security-title">Local Vault Security & Cookie Lifespan</div>
-                        <p className="ai-security-text">
-                          • <strong>~30-Day Auto Persistence:</strong> Web sessions remain active for roughly a month. Zyro auto-detects if a session requires re-authentication.<br />
-                          • <strong>Zero Remote Storage:</strong> Session cookies are encrypted strictly in your local OS storage, never shared with Zyro servers.<br />
-                          • <strong>Pre-Interview Check:</strong> Zyro verifies session readiness before starting an interview to ensure smooth, uninterrupted assistance.
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                )}
-                </div>
+                <AiSourcePanel
+                  source={aiSource}
+                  locked={!hasByokAccess}
+                  statuses={{ chatgpt: chatgptStatus, claude: claudeStatus, gemini: geminiStatus, glm: glmStatus }}
+                  loadingProvider={providerLoading}
+                  onSelectSource={(mode) => {
+                    if (mode === 'own_account' && !hasByokAccess) {
+                      setShowByokPaywall(true)
+                      return
+                    }
+                    setAiSource(mode)
+                    localStorage.setItem('zyro_ai_source', mode)
+                  }}
+                  onConnect={connectProvider}
+                  onDisconnect={disconnectProviderAccount}
+                  onOpenExternal={(url) => window.api.openExternal(url)}
+                />
               </div>
             )}
 
@@ -3259,9 +1796,9 @@ export default function SetupPage({
 
                     <div style={{ padding: '12px', borderRadius: '12px', background: 'linear-gradient(135deg, rgba(139,92,246,0.15), rgba(99,102,241,0.1))', border: '1.5px solid rgba(139,92,246,0.5)', cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center', transition: 'all 0.2s ease', position: 'relative' }}>
                       <div style={{ position: 'absolute', top: '-8px', background: 'linear-gradient(90deg, #8b5cf6, #3b82f6)', padding: '2px 8px', borderRadius: '8px', fontSize: '9px', fontWeight: 800, color: '#fff', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Recommended</div>
-                      <div style={{ fontSize: '12px', color: '#c4b5fd', marginBottom: '4px', fontWeight: 600 }}>Monthly Auto-Renew</div>
-                      <div style={{ fontSize: '20px', color: '#fff', fontWeight: 700, fontFamily: 'monospace' }}>₹100<span style={{ fontSize: '12px', color: '#94a3b8' }}>/mo</span></div>
-                      <div style={{ fontSize: '10px', color: '#94a3b8', marginTop: '4px' }}>Cancel anytime</div>
+                      <div style={{ fontSize: '12px', color: '#c4b5fd', marginBottom: '4px', fontWeight: 600 }}>Autopay · Save ₹20</div>
+                      <div style={{ fontSize: '20px', color: '#fff', fontWeight: 700, fontFamily: 'monospace' }}>₹80<span style={{ fontSize: '12px', color: '#94a3b8' }}>/mo</span></div>
+                      <div style={{ fontSize: '10px', color: '#94a3b8', marginTop: '4px' }}>Renews monthly · cancel anytime</div>
                     </div>
                   </div>
 
@@ -3276,7 +1813,82 @@ export default function SetupPage({
                     <svg width="14" height="14" viewBox="0 0 256 256" fill="currentColor"><path d="M221.66,133.66l-72,72a8,8,0,0,1-11.32-11.32L196.69,136H40a8,8,0,0,1,0-16H196.69L138.34,61.66a8,8,0,0,1,11.32-11.32l72,72A8,8,0,0,1,221.66,133.66Z"/></svg>
                   </button>
                   <div style={{ textAlign: 'center', marginTop: '12px', fontSize: '11px', color: '#64748b' }}>
-                    Already paid? <span style={{ color: '#8b5cf6', cursor: 'pointer', textDecoration: 'underline' }} onClick={() => setShowByokPaywall(false)}>Refresh Status</span>
+                    Already paid?{' '}
+                    <span
+                      style={{ color: '#8b5cf6', cursor: byokRefreshing ? 'default' : 'pointer', textDecoration: 'underline' }}
+                      onClick={() => { if (!byokRefreshing) void refreshByokStatus() }}
+                    >
+                      {byokRefreshing ? 'Checking…' : 'Refresh Status'}
+                    </span>
+                    {byokStillLocked && !byokRefreshing && (
+                      <div style={{ marginTop: '6px', color: '#94a3b8' }}>
+                        Not active yet — if you just paid, give it a few seconds. This unlocks on its own.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {showSessionInUse && (
+              <div className="ai-warning-modal-backdrop" onClick={() => setShowSessionInUse(false)}>
+                <div className="ai-warning-modal-card" onClick={(e) => e.stopPropagation()}>
+                  <div className="ai-warning-modal-header">
+                    <div className="ai-warning-icon-box">
+                      <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" fill="currentColor" viewBox="0 0 256 256">
+                        <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm-8-80V80a8,8,0,0,1,16,0v56a8,8,0,0,1-16,0Zm20,36a12,12,0,1,1-12-12A12,12,0,0,1,140,172Z" />
+                      </svg>
+                    </div>
+                    <div>
+                      <div className="ai-warning-title">Unlimited plan already in use</div>
+                      <span style={{ fontSize: '11px', color: '#94a3b8' }}>One live session at a time</span>
+                    </div>
+                  </div>
+                  <p className="ai-warning-body-text">
+                    Your Unlimited plan is running a session on another device. End that session first, then start here.
+                    If that device crashed or went offline, this frees up on its own within about 3 minutes.
+                  </p>
+                  <div className="ai-warning-actions">
+                    <button type="button" onClick={() => setShowSessionInUse(false)} className="ai-warning-btn-primary">
+                      OK
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {showByokUnlocked && (
+              <div className="ai-warning-modal-backdrop" onClick={() => setShowByokUnlocked(false)}>
+                <div className="ai-warning-modal-card" onClick={(e) => e.stopPropagation()}>
+                  <div className="ai-warning-modal-header">
+                    <div className="ai-warning-icon-box" style={{ background: 'rgba(34,197,94,0.15)', color: '#4ade80' }}>
+                      <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" fill="currentColor" viewBox="0 0 256 256">
+                        <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm45.66,85.66-56,56a8,8,0,0,1-11.32,0l-24-24a8,8,0,0,1,11.32-11.32L112,148.69l50.34-50.35a8,8,0,0,1,11.32,11.32Z" />
+                      </svg>
+                    </div>
+                    <div>
+                      <div className="ai-warning-title">Own Account Unlocked</div>
+                      <span style={{ fontSize: '11px', color: '#94a3b8' }}>Payment received</span>
+                    </div>
+                  </div>
+                  <p className="ai-warning-body-text">
+                    You can now use your own ChatGPT, Claude, Gemini or GLM accounts. Own Account sessions don&apos;t use credits and have no time limit.
+                  </p>
+                  <div className="ai-warning-actions">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowByokUnlocked(false)
+                        setAiSource('own_account')
+                        localStorage.setItem('zyro_ai_source', 'own_account')
+                      }}
+                      className="ai-warning-btn-primary"
+                    >
+                      Use Own Account
+                    </button>
+                    <button type="button" onClick={() => setShowByokUnlocked(false)} className="ai-warning-btn-dismiss">
+                      Close
+                    </button>
                   </div>
                 </div>
               </div>
@@ -3323,12 +1935,13 @@ export default function SetupPage({
 
           <footer className="content-footer-enhanced">
             <div className="footer-btn-row">
-              {step !== 1 && (
+              {(step !== 1 || profileStep > 0) && (
                 <button
                   type="button"
                   className="secondary-btn footer-nav-btn footer-back-btn"
                   onClick={() => {
-                    if (step === 2) setStep(1)
+                    if (step === 1) goToProfileStep((profileStep - 1) as ProfileStep)
+                    else if (step === 2) setStep(1)
                     else if (step === 'knowledge_base') setStep(2)
                     else if ((step as any) === 'ai_source') setStep('knowledge_base')
                     else if (step === 3) setStep('ai_source' as any)
@@ -3344,14 +1957,10 @@ export default function SetupPage({
               <button
                 type="button"
                 className={`primary-action-btn shimmer-btn footer-nav-btn footer-next-btn ${step === 3 ? 'success' : ''}`}
+                disabled={step === 1 && !canAdvanceProfile}
                 onClick={() => {
                   if (step === 1) {
-                    if (!name || !role) {
-                      setError('Name and Role are required.')
-                      return
-                    }
-                    setError('')
-                    setStep(2)
+                    advanceProfile()
                   } else if (step === 2) {
                     setStep('knowledge_base')
                   } else if (step === 'knowledge_base') {
@@ -3365,7 +1974,7 @@ export default function SetupPage({
               >
                 <div className="btn-shine" />
                 <span>
-                  {step === 1 && 'Next'}
+                  {step === 1 && (profileStep === LAST_PROFILE_STEP ? 'Continue to Resume Library' : 'Next')}
                   {step === 2 && 'Next'}
                   {step === 'knowledge_base' && 'Next'}
                   {(step as any) === 'ai_source' && 'Next'}

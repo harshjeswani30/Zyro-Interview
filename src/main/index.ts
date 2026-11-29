@@ -14,7 +14,7 @@ import {
   clipboard
 } from 'electron'
 import { join } from 'path'
-import { randomBytes, timingSafeEqual } from 'crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'crypto'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { readFileSync } from 'fs'
 // OpenAI and other SDKs removed — all AI calls now route via AI_GATEWAY fetch
@@ -25,6 +25,7 @@ import { loadSecureSession, storeSecureSession, clearSecureSession } from './sec
 import icon from '../../resources/icon.png?asset'
 import { autoUpdater } from 'electron-updater'
 import { localVectorDb } from './localVectorDb'
+import { semanticEmbedder } from './semanticEmbedder'
 import { prepareInterviewStart } from './interviewReadiness'
 import { drainSseEvents, extractDelta, stripThinkBlocks, SSE_DONE } from './sseParser'
 import { streamOwnAccount, streamOwnAccountVision, resetOwnAccountConversation, type OwnAccountProvider } from './ownAccountExecutor'
@@ -42,6 +43,10 @@ import {
   onUpdateErrorState,
   type AppUpdateState
 } from './updaterState'
+import {
+  attachOverlayNonActivatingController,
+  type OverlayFocusController
+} from './overlayFocusController'
 
 // ── Native Windows Stealth Engine (Ghostly Algorithm via Koffi FFI) ──
 const WDA_MONITOR = 1
@@ -254,6 +259,9 @@ const SUPABASE_ANON_KEY =
   'sb_publishable_RzCwEWjxwtqGclqY5SKCdQ_uoikKwsL'
 // NOTE: service_role key removed — all privileged operations use Edge Functions
 
+/** Cap on the end-of-interview Drive copy, kept inside the 10s exit budget. */
+const DRIVE_SYNC_TIMEOUT_MS = 6000
+
 let supabaseAccessToken: string | null = null
 let supabaseUserId: string | null = null
 let supabaseRefreshToken: string | null = null
@@ -317,6 +325,87 @@ function consumeAuthState(candidate: string | null): boolean {
 let gatewayToken: string | null = null
 let gatewayTokenExpiresAt: number = 0
 
+/**
+ * Own Account sessions answer through the user's own ChatGPT/Claude/Gemini/GLM, so they
+ * are not metered: they request an stt-only gateway token (speech-to-text is the only
+ * gateway route they need, and the only one that token can reach), skip the balance
+ * check, and skip credit/trial billing at the end. Set at every start-interview; read
+ * by end-interview-and-exit, which runs after end-interview has cleared the session.
+ */
+let gatewayTokenScope: 'full' | 'stt' = 'full'
+let ownAccountSessionActive = false
+
+/**
+ * Unlimited plan sessions: unmetered for their whole length (even if the plan ends
+ * mid-session), and limited to one live session per account (fair use) via the
+ * session-lock edge function. The server decides whether the lock is enforced;
+ * credit/trial sessions get { enforced: false }.
+ */
+let unlimitedSessionActive = false
+let sessionLockId: string | null = null
+let sessionLockHeartbeat: ReturnType<typeof setInterval> | null = null
+
+async function callSessionLock(
+  action: 'acquire' | 'heartbeat' | 'release',
+  sessionId: string
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const token = await ensureFreshSupabaseToken()
+  if (!token) throw new Error('Not logged in')
+  const res = await fetch(`${SUPABASE_URL}/functions/v1/session-lock`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action, sessionId })
+  })
+  const body = (await res.json().catch(() => ({}))) as Record<string, unknown>
+  return { status: res.status, body }
+}
+
+/** The in-flight release, so end-interview-and-exit can wait for it before quitting. */
+let pendingLockRelease: Promise<unknown> = Promise.resolve()
+
+function stopSessionLock(): void {
+  if (sessionLockHeartbeat) clearInterval(sessionLockHeartbeat)
+  sessionLockHeartbeat = null
+  const id = sessionLockId
+  sessionLockId = null
+  if (id) {
+    pendingLockRelease = callSessionLock('release', id).catch((err) =>
+      console.warn('[SessionLock] release failed (the lock goes stale on its own):', err)
+    )
+  }
+}
+
+/**
+ * Take the fair-use lock for a Gateway session. Resolves false only when the server
+ * says another session holds it; any other failure (network, function not deployed
+ * yet) lets the session start — fair use must never block a paying user on an outage.
+ */
+async function acquireSessionLock(): Promise<boolean> {
+  stopSessionLock()
+  const id = randomUUID()
+  try {
+    const { status, body } = await callSessionLock('acquire', id)
+    if (status === 409 || body.reason === 'session_in_use') return false
+    if (status === 200 && body.acquired && body.enforced) {
+      sessionLockId = id
+      sessionLockHeartbeat = setInterval(() => {
+        callSessionLock('heartbeat', id).catch((err) => console.warn('[SessionLock] heartbeat failed:', err))
+      }, 60_000)
+    }
+  } catch (err) {
+    console.warn('[SessionLock] acquire failed, starting without the lock:', err)
+  }
+  return true
+}
+
+function setGatewayTokenScope(scope: 'full' | 'stt'): void {
+  if (scope === gatewayTokenScope) return
+  gatewayTokenScope = scope
+  // A token of the other scope must never be reused across the switch.
+  gatewayToken = null
+  gatewayTokenExpiresAt = 0
+}
+
 function isTokenExpired(token: string | null): boolean {
   if (!token) return true
   try {
@@ -374,6 +463,7 @@ async function fetchGatewayToken(): Promise<string> {
   if (!accessToken) {
     throw new Error('No Supabase token available')
   }
+  const requestedScope = gatewayTokenScope
   const res = await fetch(
     `${SUPABASE_URL}/functions/v1/generate-gateway-token`,
     {
@@ -383,11 +473,15 @@ async function fetchGatewayToken(): Promise<string> {
         Authorization: `Bearer ${accessToken}`,
         apikey: SUPABASE_ANON_KEY,
       },
+      body: requestedScope === 'stt' ? JSON.stringify({ scope: 'stt' }) : undefined,
     }
   )
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
     console.warn('[GatewayToken] Failed to fetch token:', res.status, err)
+    if (err?.error === 'own_account_locked') {
+      throw new Error('own_account_locked')
+    }
     if (err?.error === 'trial_expired') {
       BrowserWindow.getAllWindows().forEach(win => {
         if (!win.isDestroyed()) win.webContents.send('trial-expired')
@@ -398,6 +492,11 @@ async function fetchGatewayToken(): Promise<string> {
   const data = await res.json() as { token?: string; expiresAt?: number; tier?: string }
   if (!data.token || !data.expiresAt) {
     throw new Error('Gateway token response was incomplete')
+  }
+  // The session switched scope while this request was in flight: hand the token to
+  // this caller but do not cache it for the new scope.
+  if (requestedScope !== gatewayTokenScope) {
+    return data.token
   }
   gatewayToken = data.token
   gatewayTokenExpiresAt = data.expiresAt
@@ -608,11 +707,20 @@ function extractProtocolParam(url: string, key: string): string | null {
 
 let mainWindow: BrowserWindow | null = null
 let overlayWindow: BrowserWindow | null = null
+let overlayFocusController: OverlayFocusController | null = null
 let pendingSessionData: unknown = null
 let activeResizeInterval: NodeJS.Timeout | null = null
 let activeBlockerId: number | null = null
 let overlayVisible = true // tracks Ctrl+B stealth toggle state (monitor)
 let screenProtectionEnabled = true // tracks Ctrl+N screen share protection toggle state
+
+/** Interview-only global nav keys: [accelerator, overlay channel, payload]. */
+const NAV_GLOBAL_SHORTCUTS: ReadonlyArray<readonly [string, string, string]> = [
+  ['Ctrl+Up', 'scroll-overlay', 'up'],
+  ['Ctrl+Down', 'scroll-overlay', 'down'],
+  ['Ctrl+Left', 'history-nav', 'prev'],
+  ['Ctrl+Right', 'history-nav', 'next']
+]
 
 // Guard helper: only send if the window + webContents are still alive
 function safeSend(
@@ -784,7 +892,9 @@ function createOverlayWindow(): void {
     transparent: true,
     alwaysOnTop: true,
     skipTaskbar: true,
-    focusable: true,
+    // Keep non-focusable so clicking overlay header/deck controls never steals OS focus
+    // (window.blur) from the active browser; manual Composer typing enables focus briefly.
+    focusable: false,
     resizable: true, // Enable to allow setSize to work reliably
     movable: true,
     hasShadow: false,
@@ -801,15 +911,20 @@ function createOverlayWindow(): void {
   applyStealthMode(overlayWindow)
   overlayWindow.setAlwaysOnTop(true, 'screen-saver')
 
-  // Re-assert topmost whenever the window loses focus (Windows can demote HWND_TOPMOST)
-  overlayWindow.on('blur', () => {
-    if (overlayWindow && !overlayWindow.isDestroyed()) {
-      overlayWindow.setAlwaysOnTop(true, 'screen-saver')
+  // Subclass WM_MOUSEACTIVATE -> MA_NOACTIVATE on Windows so buttons receive real
+  // clicks while focusable=false, and re-assert topmost whenever focus shifts.
+  overlayFocusController = attachOverlayNonActivatingController(overlayWindow, () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return []
+    try {
+      return [readHWND(mainWindow.getNativeWindowHandle())]
+    } catch {
+      return []
     }
   })
 
   overlayWindow.on('closed', () => {
     overlayWindow = null
+    overlayFocusController = null
     if (!mainWindow || mainWindow.isDestroyed()) {
       destroyBackgroundWindows()
     }
@@ -1004,8 +1119,14 @@ function setupIPC(): void {
     return localVectorDb.indexContent(source, content)
   })
 
-  ipcMain.handle('search-local-vector-db', (_event, { query, topK }) => {
-    return localVectorDb.search(query, topK || 3)
+  // `sources` (optional) restricts retrieval to those indexed sources — e.g. the
+  // résumé + the ACTIVE knowledge base only, so an inactive KB never leaks in.
+  ipcMain.handle('search-local-vector-db', (_event, { query, topK, sources }) => {
+    return localVectorDb.search(query, topK || 3, Array.isArray(sources) ? sources : undefined)
+  })
+
+  ipcMain.handle('clear-local-content', (_event, source: string) => {
+    if (typeof source === 'string' && source) localVectorDb.clearSource(source)
   })
 
   ipcMain.handle('get-session', () => pendingSessionData)
@@ -1103,30 +1224,65 @@ function setupIPC(): void {
     const token = await ensureFreshSupabaseToken()
     if (!supabaseUserId || !token) throw new Error('Not logged in')
 
-    const balanceData = await prepareInterviewStart({
-      prewarmGatewayToken: ensureFreshGatewayToken,
-      checkBalance: async () => {
-        const balanceRes = await fetch(`${SUPABASE_URL}/functions/v1/check-balance`, {
-          method: 'GET',
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${token}`
-          }
-        })
-        if (!balanceRes.ok) throw new Error('Failed to check balance')
-        return balanceRes.json()
+    const isOwnAccountSession = (sessionData as { aiSource?: unknown } | null)?.aiSource === 'own_account'
+    ownAccountSessionActive = isOwnAccountSession
+    unlimitedSessionActive = false
+    stopSessionLock()
+    setGatewayTokenScope(isOwnAccountSession ? 'stt' : 'full')
+
+    let sessionDataWithProfile: Record<string, unknown>
+    if (isOwnAccountSession) {
+      // No balance check: Own Account sessions use no credits and no trial time.
+      // The stt-only token IS the gate — the server issues it only while the
+      // Own Account unlock is active.
+      try {
+        await ensureFreshGatewayToken()
+      } catch (err) {
+        const locked = err instanceof Error && err.message === 'own_account_locked'
+        console.warn(`[Main] Blocked own-account start for ${supabaseUserId}:`, err)
+        return { allowed: false, reason: locked ? 'own_account_locked' : 'gateway_unavailable' }
       }
-    })
+      sessionDataWithProfile = { ...(sessionData as Record<string, unknown>) }
+    } else {
+      const balanceData = await prepareInterviewStart({
+        prewarmGatewayToken: ensureFreshGatewayToken,
+        checkBalance: async () => {
+          const balanceRes = await fetch(`${SUPABASE_URL}/functions/v1/check-balance`, {
+            method: 'GET',
+            headers: {
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: `Bearer ${token}`
+            }
+          })
+          if (!balanceRes.ok) throw new Error('Failed to check balance')
+          return balanceRes.json()
+        }
+      })
 
-    if (!balanceData.allowed) {
-      console.warn(`[Main] Blocked start-interview for ${supabaseUserId}: ${balanceData.reason}`)
-      return { allowed: false, reason: 'insufficient_balance' }
-    }
+      if (!balanceData.allowed) {
+        console.warn(`[Main] Blocked start-interview for ${supabaseUserId}: ${balanceData.reason}`)
+        return { allowed: false, reason: 'insufficient_balance' }
+      }
 
-    const sessionDataWithProfile = {
-      ...(sessionData as Record<string, unknown>),
-      trial_seconds_used: balanceData.trial_seconds_used,
-      sessions_balance: balanceData.sessions_balance
+      // Unlimited plan: unmetered session, one live session per account.
+      const unlimitedUntil =
+        balanceData.tier === 'unlimited' && typeof balanceData.unlimited_expires_at === 'string'
+          ? balanceData.unlimited_expires_at
+          : null
+      if (unlimitedUntil) {
+        if (!(await acquireSessionLock())) {
+          console.warn(`[Main] Blocked start-interview for ${supabaseUserId}: Unlimited plan already in use`)
+          return { allowed: false, reason: 'session_in_use' }
+        }
+        unlimitedSessionActive = true
+      }
+
+      sessionDataWithProfile = {
+        ...(sessionData as Record<string, unknown>),
+        trial_seconds_used: balanceData.trial_seconds_used,
+        sessions_balance: balanceData.sessions_balance,
+        unlimited_expires_at: unlimitedUntil
+      }
     }
     pendingSessionData = sessionDataWithProfile
 
@@ -1139,12 +1295,14 @@ function setupIPC(): void {
           'set-auto-answer',
           !!(sessionDataWithProfile as Record<string, unknown>).autoAnswer
         )
+        overlayFocusController?.reset()
         applyStealthMode(overlayWindow!)
-        if (!overlayWindow!.isDestroyed()) overlayWindow!.show()
+        if (!overlayWindow!.isDestroyed()) overlayWindow!.showInactive()
       })
     } else {
       const { width } = screen.getPrimaryDisplay().workAreaSize
       // Reset a reused overlay back to the default size (940x700)
+      overlayFocusController?.reset()
       overlayWindow.setBounds({
         x: Math.floor((width - 940) / 2),
         y: 12,
@@ -1159,8 +1317,9 @@ function setupIPC(): void {
           'set-auto-answer',
           !!(sessionDataWithProfile as Record<string, unknown>).autoAnswer
         )
+        overlayFocusController?.reset()
         applyStealthMode(overlayWindow!)
-        if (!overlayWindow!.isDestroyed()) overlayWindow!.show()
+        if (!overlayWindow!.isDestroyed()) overlayWindow!.showInactive()
       })
     }
 
@@ -1170,49 +1329,18 @@ function setupIPC(): void {
       console.log('[Main] Power save blocker started, ID:', activeBlockerId)
     }
 
-    // Register scroll shortcuts globally during the interview
-    try {
-      globalShortcut.register('Up', () => {
-        safeSend(overlayWindow, 'scroll-overlay', 'up')
-      })
-      globalShortcut.register('Down', () => {
-        safeSend(overlayWindow, 'scroll-overlay', 'down')
-      })
-      globalShortcut.register('num8', () => {
-        safeSend(overlayWindow, 'scroll-overlay', 'up')
-      })
-      globalShortcut.register('num2', () => {
-        safeSend(overlayWindow, 'scroll-overlay', 'down')
-      })
-      globalShortcut.register('num9', () => {
-        safeSend(overlayWindow, 'scroll-overlay', 'up')
-      })
-      globalShortcut.register('num3', () => {
-        safeSend(overlayWindow, 'scroll-overlay', 'down')
-      })
-      globalShortcut.register('num7', () => {
-        safeSend(overlayWindow, 'scroll-overlay', 'up')
-      })
-      globalShortcut.register('num1', () => {
-        safeSend(overlayWindow, 'scroll-overlay', 'down')
-      })
-      // Left/Right page through already-answered Q&A (prev = older, next = newer).
-      // Bare arrows match the existing bare Up/Down convention above, with the
-      // numpad 4/6 aliases for keyboards where the arrow cluster is awkward.
-      globalShortcut.register('Left', () => {
-        safeSend(overlayWindow, 'history-nav', 'prev')
-      })
-      globalShortcut.register('Right', () => {
-        safeSend(overlayWindow, 'history-nav', 'next')
-      })
-      globalShortcut.register('num4', () => {
-        safeSend(overlayWindow, 'history-nav', 'prev')
-      })
-      globalShortcut.register('num6', () => {
-        safeSend(overlayWindow, 'history-nav', 'next')
-      })
-    } catch (err) {
-      console.error('[Main] Failed to register global scroll shortcuts:', err)
+    // Scroll (Ctrl+Up/Down) and answer history (Ctrl+Left/Right) work globally during
+    // the interview. They carry Ctrl on purpose: a global hotkey is swallowed by
+    // Windows for every other app, and bare arrows/numpad digits would stop the user
+    // moving the cursor or typing numbers in a coding-round editor.
+    for (const [accelerator, channel, arg] of NAV_GLOBAL_SHORTCUTS) {
+      try {
+        globalShortcut.register(accelerator, () => {
+          safeSend(overlayWindow, channel, arg)
+        })
+      } catch (err) {
+        console.error(`[Main] Failed to register global shortcut ${accelerator}:`, err)
+      }
     }
 
     // Register Ctrl+B stealth toggle — instantly hides/shows the overlay
@@ -1251,6 +1379,25 @@ function setupIPC(): void {
       console.error('[Main] Failed to register Ctrl+N stealth shortcut:', err)
     }
 
+    // Global header/feed shortcuts (Ctrl+Shift+...) work even while the browser holds OS
+    // focus and keep the cursor inside the browser (zero blur, zero mouseleave).
+    const headerGlobalShortcuts: Array<[string, string]> = [
+      ['Ctrl+Shift+Space', 'toggle-listening'],
+      ['Ctrl+Shift+S', 'trigger-screen-scan'],
+      ['Ctrl+Shift+A', 'toggle-auto-answer'],
+      ['Ctrl+Shift+M', 'toggle-minimize'],
+      ['Ctrl+Shift+Backspace', 'clear-transcript']
+    ]
+    for (const [accelerator, channel] of headerGlobalShortcuts) {
+      try {
+        globalShortcut.register(accelerator, () => {
+          safeSend(overlayWindow, channel)
+        })
+      } catch (err) {
+        console.warn(`[Main] Failed to register global shortcut ${accelerator}:`, err)
+      }
+    }
+
     mainWindow?.hide()
     return { allowed: true }
   })
@@ -1271,18 +1418,25 @@ function setupIPC(): void {
     // would mean the next session starts with the wrong (already-used) expiry.
     gatewayToken = null
     gatewayTokenExpiresAt = 0
+    // Back to full scope so setup-screen gateway features (e.g. resume refine) work
+    // after an Own Account session. ownAccountSessionActive / unlimitedSessionActive
+    // are deliberately kept: end-interview-and-exit reads them after this handler.
+    setGatewayTokenScope('full')
+    // Free the Unlimited fair-use lock so the account can start a session elsewhere.
+    stopSessionLock()
 
-    // Release scroll + stealth shortcuts
-    globalShortcut.unregister('Up')
-    globalShortcut.unregister('Down')
-    globalShortcut.unregister('Left')
-    globalShortcut.unregister('Right')
+    // Release scroll + stealth + header shortcuts
+    NAV_GLOBAL_SHORTCUTS.forEach(([accelerator]) => globalShortcut.unregister(accelerator))
     globalShortcut.unregister('Ctrl+B')
     globalShortcut.unregister('Ctrl+N')
-    const numpadKeys = ['num8', 'num2', 'num9', 'num3', 'num7', 'num1', 'num4', 'num6']
-    numpadKeys.forEach((key) => globalShortcut.unregister(key))
+    globalShortcut.unregister('Ctrl+Shift+Space')
+    globalShortcut.unregister('Ctrl+Shift+S')
+    globalShortcut.unregister('Ctrl+Shift+A')
+    globalShortcut.unregister('Ctrl+Shift+M')
+    globalShortcut.unregister('Ctrl+Shift+Backspace')
 
-    // Reset overlay stealth state so next session starts visible + protected
+    // Reset overlay stealth & focus state so next session starts visible + non-activating + protected
+    overlayFocusController?.reset()
     overlayVisible = true
     screenProtectionEnabled = true
     if (overlayWindow && !overlayWindow.isDestroyed()) {
@@ -1720,16 +1874,28 @@ function setupIPC(): void {
 
       // Best-effort Drive copy. The edge function no-ops for users who are
       // not connected; failures here never affect the DB record.
+      //
+      // Awaited on purpose: the exit flow calls app.exit(0) as soon as this
+      // returns, and a fire-and-forget fetch was killed before it ever left the
+      // machine, so live-session records never reached Drive. The overlay is
+      // already hidden by then, so the wait is invisible; the timeout keeps it
+      // inside end-interview-and-exit's 10s budget.
       if (transcriptId) {
-        fetch(`${SUPABASE_URL}/functions/v1/drive-sync-transcript`, {
-          method: 'POST',
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({ transcriptId })
-        }).catch((err) => console.warn('[Supabase] Drive sync skipped:', err))
+        try {
+          const sync = await fetch(`${SUPABASE_URL}/functions/v1/drive-sync-transcript`, {
+            method: 'POST',
+            headers: {
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ transcriptId }),
+            signal: AbortSignal.timeout(DRIVE_SYNC_TIMEOUT_MS)
+          })
+          if (!sync.ok) console.warn(`[Supabase] Drive sync failed: ${sync.status}`)
+        } catch (err) {
+          console.warn('[Supabase] Drive sync skipped:', err)
+        }
       }
       return { ok: true, transcriptId: transcriptId ?? undefined }
     } catch (err) {
@@ -1801,7 +1967,11 @@ function setupIPC(): void {
     await Promise.race([
       (async () => {
         try {
-          if (premium) {
+          if (ownAccountSessionActive || unlimitedSessionActive) {
+            // Own Account and Unlimited sessions are not billed: no credits, no trial
+            // seconds (deduct-credit-hours also refuses to bill an Unlimited session).
+            console.log('[EndInterview] Unmetered session — skipping credit/trial billing')
+          } else if (premium) {
             await invokeDeductCreditHours({ durationSeconds: elapsed, releaseHold })
           } else {
             await invokeUpdateTrial(Math.max(0, elapsed))
@@ -1809,6 +1979,10 @@ function setupIPC(): void {
         } catch (err) {
           console.warn('[EndInterview] billing step failed:', err)
         }
+        // end-interview already started releasing the fair-use lock; let it land
+        // before the app quits (it goes stale on its own if this is cut short).
+        stopSessionLock()
+        await pendingLockRelease
         try {
           const sessionId = await logSessionReturningId(elapsed, startedAt, sessionType)
           if (qa.length > 0) {
@@ -2103,6 +2277,40 @@ function setupIPC(): void {
       }
     }
   )
+
+  /**
+   * Résumé extraction for Setup. Goes to /gateway/resume-refine (Gemini 3.5 Flash-Lite)
+   * with the WHOLE résumé text — no client-side trim and no token cap; the model's own
+   * output ceiling is the only limit. Live answers are unaffected (still gpt-oss).
+   * `unsupported` means the deployed gateway predates this route; the renderer then
+   * falls back to the old /gateway/llm path so résumé upload never breaks.
+   */
+  ipcMain.handle('refine-resume', async (_event, resumeText: string) => {
+    try {
+      await ensureFreshGatewayToken()
+      const res = await withRetry(
+        () =>
+          fetchWithTimeout(`${AI_GATEWAY}/gateway/resume-refine`, {
+            method: 'POST',
+            headers: gatewayHeaders(),
+            body: JSON.stringify({ resume_text: resumeText }),
+            // A long résumé can produce several thousand output tokens.
+            timeout: 180000
+          }),
+        2
+      )
+      const data = (await res.json()) as { text?: string; truncated?: boolean; provider?: string }
+      console.log(
+        `[ResumeRefine] provider=${data.provider} in=${resumeText.length} out=${data.text?.length ?? 0} truncated=${!!data.truncated}`
+      )
+      return { status: 'ok', text: data.text || '', truncated: !!data.truncated, provider: data.provider }
+    } catch (err: unknown) {
+      const e = err as { status?: number; message?: string }
+      if (e?.status === 404) return { status: 'unsupported' }
+      console.error('[ResumeRefine] failed:', e?.message || err)
+      return { status: 'error', error: String(e?.message || err) }
+    }
+  })
 
   const STREAM_FIRST_BYTE_MS = 20000
   const STREAM_IDLE_MS = 12000
@@ -2492,6 +2700,10 @@ function setupIPC(): void {
     overlayWindow?.setIgnoreMouseEvents(ignore, options)
   })
 
+  ipcMain.handle('set-overlay-input-focus', (_event, enabled: boolean) => {
+    return overlayFocusController?.setInputFocus(!!enabled) ?? false
+  })
+
   ipcMain.on('toggle-compact', (_event, _minimized: boolean) => {
     if (!overlayWindow || overlayWindow.isDestroyed()) return
     overlayWindow.setAlwaysOnTop(true, 'screen-saver')
@@ -2708,6 +2920,18 @@ app.whenReady().then(() => {
 
   setupIPC()
   createMainWindow()
+
+  // On-device RAG embeddings: one-time background download (~135 MB) on first run,
+  // then load. Delayed so it never competes with startup; until it is ready (or if it
+  // fails) the hash search keeps working. Once ready, already-indexed content is
+  // embedded in the background.
+  semanticEmbedder.onReady(() => void localVectorDb.embedPending())
+  const startEmbedder = async (attempt: number): Promise<void> => {
+    await semanticEmbedder.start()
+    // Offline / interrupted download: retry a few times, resuming the partial file.
+    if (!semanticEmbedder.ready && attempt < 5) setTimeout(() => void startEmbedder(attempt + 1), 10 * 60_000)
+  }
+  setTimeout(() => void startEmbedder(1), 20_000)
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createMainWindow()

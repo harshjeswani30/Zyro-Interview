@@ -8,10 +8,12 @@ export interface TimerTabProps {
     band: TimeBand
     /** Remaining fraction of the session, 0..1. */
     progress: number
+    /** Replaces the band word ("Left"/"Low"/"Ending"), e.g. "No limit" for Own Account. */
+    caption?: string
 }
 
 /** Floating session-balance tab. The root element (OverlayPage) carries `data-time`. */
-function TimerTabBase({ label, band, progress }: TimerTabProps): React.ReactElement {
+function TimerTabBase({ label, band, progress, caption }: TimerTabProps): React.ReactElement {
     const clamped = Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 0
 
     return (
@@ -19,7 +21,7 @@ function TimerTabBase({ label, band, progress }: TimerTabProps): React.ReactElem
             <span className="pip" />
             <span className="num">{label}</span>
             <span className="lbl">
-                {band === 'crit' ? 'Ending' : band === 'warn' ? 'Low' : 'Left'}
+                {caption ?? (band === 'crit' ? 'Ending' : band === 'warn' ? 'Low' : 'Left')}
             </span>
             <span className="bar">
                 <i style={{ width: `${clamped * 100}%` }} />

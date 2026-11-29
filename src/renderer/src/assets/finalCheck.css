@@ -1,0 +1,521 @@
+/* Final Check step (FinalCheck.tsx). Scoped under .fck*. Two accents only:
+   purple = actions / keys / "needs a look", green = ready / OK. */
+
+.fck {
+  --fck-card: #15161d;
+  --fck-card-2: #121318;
+  --fck-field: #191a21;
+  --fck-field-h: #1d1e27;
+  --fck-line: #262838;
+  --fck-line-2: #2e3040;
+  --fck-line-h: #3d3f52;
+  --fck-div: #22242f;
+  --fck-text: #ecedf2;
+  --fck-text-2: #c6c8d3;
+  --fck-muted: #9a9cab;
+  --fck-faint: #858899;
+  --fck-purple: #8b5cf6;
+  --fck-purple-text: #b69cff;
+  --fck-purple-bg: rgba(139, 92, 246, 0.12);
+  --fck-green: #22c55e;
+  --fck-green-text: #4ade80;
+  --fck-green-bg: rgba(34, 197, 94, 0.12);
+  width: 100%;
+  max-width: 920px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  color: var(--fck-text);
+  font-family: 'Inter', 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+}
+
+.fck :focus-visible {
+  outline: 2px solid var(--fck-purple-text);
+  outline-offset: 2px;
+}
+
+.fck-oneline {
+  display: block;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fck-muted {
+  font-size: 12px;
+  color: var(--fck-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+/* ---- readiness banner with progress ring ---- */
+.fck-status {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--fck-line);
+  background: linear-gradient(180deg, var(--fck-card) 0%, var(--fck-card-2) 100%);
+}
+.fck-status.ready {
+  border-color: rgba(34, 197, 94, 0.38);
+  background:
+    radial-gradient(120% 140% at 0% 0%, rgba(34, 197, 94, 0.12) 0%, transparent 55%),
+    linear-gradient(180deg, #121a16 0%, #101412 100%);
+}
+.fck-status.review {
+  border-color: #4b3a86;
+  background:
+    radial-gradient(120% 140% at 0% 0%, rgba(139, 92, 246, 0.14) 0%, transparent 55%),
+    linear-gradient(180deg, #19152c 0%, #141224 100%);
+}
+.fck-ring {
+  position: relative;
+  flex: none;
+  width: 56px;
+  height: 56px;
+  display: grid;
+  place-items: center;
+}
+/* Only the ring itself is rotated (so the arc starts at 12 o'clock), not the check. */
+.fck-ring > svg {
+  position: absolute;
+  inset: 0;
+  transform: rotate(-90deg);
+  overflow: visible;
+}
+.fck-ring-core {
+  stroke: none;
+}
+.fck-status.ready .fck-ring-core {
+  fill: rgba(34, 197, 94, 0.1);
+}
+.fck-status.review .fck-ring-core {
+  fill: rgba(139, 92, 246, 0.1);
+}
+.fck-ring-track {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.07);
+  stroke-width: 4;
+}
+.fck-ring-fill {
+  fill: none;
+  stroke-width: 4;
+  stroke-linecap: round;
+}
+.fck-status.ready .fck-ring-fill {
+  filter: drop-shadow(0 0 5px rgba(34, 197, 94, 0.55));
+}
+.fck-status.review .fck-ring-fill {
+  filter: drop-shadow(0 0 5px rgba(139, 92, 246, 0.5));
+}
+.fck-ring-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.fck-ring-label svg {
+  display: block;
+}
+.fck-ring-label b {
+  font-size: 16px;
+  font-weight: 800;
+}
+.fck-ring-label small {
+  font-size: 10.5px;
+  font-weight: 600;
+  opacity: 0.7;
+  /* sit on the big digit's baseline */
+  transform: translateY(2px);
+}
+.fck-status.ready .fck-ring-label {
+  color: var(--fck-green-text);
+  filter: drop-shadow(0 0 6px rgba(74, 222, 128, 0.45));
+}
+.fck-status.review .fck-ring-label {
+  color: var(--fck-purple-text);
+}
+/* Soft ripple that pulses out of the ring once everything is ready. */
+.fck-ripple {
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  border: 2px solid rgba(74, 222, 128, 0.45);
+  opacity: 0;
+  animation: fck-ripple 2.6s ease-out 1.2s infinite;
+  pointer-events: none;
+}
+.fck-ripple-2 {
+  animation-delay: 2.5s;
+}
+@keyframes fck-ripple {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.7;
+  }
+  80%,
+  100% {
+    transform: scale(1.55);
+    opacity: 0;
+  }
+}
+.fck-status-text {
+  flex: 1;
+  min-width: 0;
+}
+.fck-status h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.fck-status p {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--fck-muted);
+}
+
+/* ---- cards ---- */
+.fck-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: clamp(16px, 2.4vh, 20px) clamp(16px, 2.2vw, 22px);
+  border: 1px solid var(--fck-line);
+  border-radius: 14px;
+  background: linear-gradient(180deg, var(--fck-card) 0%, var(--fck-card-2) 100%);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.03) inset,
+    0 8px 24px rgba(0, 0, 0, 0.25);
+}
+.fck-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--fck-div);
+}
+.fck-card-head h3 {
+  flex: none;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+/* Two tiles per line; one column only on a very narrow window. */
+.fck-rows,
+.fck-keys {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 860px) {
+  .fck-rows,
+  .fck-keys {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.fck-rows > li,
+.fck-keys > li {
+  min-width: 0;
+}
+
+/* ---- summary tiles (whole tile is the Edit button) ---- */
+.fck .fck-row {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 12px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--fck-line);
+  background: var(--fck-field);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.18s,
+    background 0.18s,
+    transform 0.18s,
+    box-shadow 0.18s;
+}
+.fck .fck-row:hover,
+.fck .fck-row:focus-visible {
+  border-color: #5b46a3;
+  background: var(--fck-field-h);
+  transform: translateY(-2px);
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.3);
+}
+.fck .fck-row:active {
+  transform: translateY(0);
+}
+.fck .fck-row.review {
+  border-color: #4b3a86;
+  background: linear-gradient(180deg, #1a1629 0%, #17141f 100%);
+}
+.fck-row-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid #3b2f66;
+  background: var(--fck-purple-bg);
+  color: var(--fck-purple-text);
+  transition:
+    background 0.18s,
+    box-shadow 0.18s;
+}
+.fck .fck-row:hover .fck-row-icon {
+  background: rgba(139, 92, 246, 0.22);
+  box-shadow: 0 0 0 4px rgba(139, 92, 246, 0.1);
+}
+.fck-row-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.fck-row-label {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--fck-faint);
+}
+.fck-row-value {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fck-text);
+}
+.fck-row-detail {
+  font-size: 12px;
+  color: var(--fck-muted);
+}
+.fck .fck-row.review .fck-row-detail {
+  color: var(--fck-purple-text);
+}
+/* Status dot, swapped for "Edit →" on hover. */
+.fck-row-end {
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 22px;
+}
+.fck-dot {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  transition:
+    opacity 0.15s,
+    transform 0.15s;
+}
+.fck-dot.ok {
+  background: var(--fck-green-bg);
+  border: 1px solid rgba(34, 197, 94, 0.5);
+  color: var(--fck-green-text);
+}
+.fck-dot.review {
+  border: 1.5px solid var(--fck-purple);
+}
+.fck-dot.review::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fck-purple);
+  animation: fck-pulse 1.6s ease-in-out infinite;
+}
+.fck-edit {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--fck-purple-text);
+  opacity: 0;
+  transform: translateX(-4px);
+  transition:
+    opacity 0.15s,
+    transform 0.15s;
+}
+.fck .fck-row:hover .fck-dot,
+.fck .fck-row:focus-visible .fck-dot {
+  opacity: 0;
+  transform: scale(0.8);
+}
+.fck .fck-row:hover .fck-edit,
+.fck .fck-row:focus-visible .fck-edit {
+  opacity: 1;
+  transform: translateX(0);
+}
+
+/* ---- shortcuts ---- */
+.fck-try {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid #3b2f66;
+  background: var(--fck-purple-bg);
+  color: var(--fck-purple-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.fck-try-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fck-purple);
+  animation: fck-pulse 1.6s ease-in-out infinite;
+}
+.fck-key-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  height: 100%;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--fck-line);
+  background: var(--fck-field);
+  transition:
+    border-color 0.18s,
+    background 0.18s,
+    box-shadow 0.25s;
+}
+.fck-key-row:hover {
+  border-color: var(--fck-line-h);
+  background: var(--fck-field-h);
+}
+.fck-caps {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.fck-caps kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid #3b2f66;
+  border-bottom-width: 2px;
+  background: #1b1730;
+  color: var(--fck-purple-text);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  transition:
+    transform 0.12s,
+    border-bottom-width 0.12s,
+    background 0.12s,
+    color 0.12s;
+}
+.fck-key-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.fck-key-text b {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fck-text);
+}
+.fck-key-text span {
+  font-size: 12px;
+  color: var(--fck-muted);
+}
+/* "Try it": the tile of the shortcut just pressed. */
+.fck-key-row.pressed {
+  border-color: var(--fck-purple);
+  background: #1c1730;
+  box-shadow:
+    0 0 0 3px rgba(139, 92, 246, 0.18),
+    0 8px 20px rgba(124, 58, 237, 0.18);
+}
+.fck-key-row.pressed kbd {
+  transform: translateY(1px);
+  border-bottom-width: 1px;
+  background: var(--fck-purple);
+  color: #fff;
+}
+.fck-works {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(34, 197, 94, 0.5);
+  background: var(--fck-green-bg);
+  color: var(--fck-green-text);
+  font-size: 11px;
+  font-weight: 650;
+  animation: fck-pop 0.22s ease-out;
+}
+
+@keyframes fck-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+@keyframes fck-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fck *,
+  .fck *::before,
+  .fck *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

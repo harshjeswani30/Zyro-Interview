@@ -1,0 +1,306 @@
+/* "Add preparation material" form (KbAddForm.tsx). All selectors are scoped under .kaf* */
+
+.kaf {
+  --kaf-field: #191a21;
+  --kaf-field-h: #1d1e26;
+  --kaf-line: #2e3040;
+  --kaf-line-h: #3d3f52;
+  --kaf-text: #ecedf2;
+  --kaf-text-2: #c6c8d3;
+  --kaf-muted: #9a9cab;
+  --kaf-placeholder: #858899;
+  --kaf-accent: #8b5cf6;
+  --kaf-accent-strong: #7c3aed;
+  --kaf-accent-text: #b69cff;
+  --kaf-warn: #fbbf24;
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: clamp(18px, 2.6vh, 26px) clamp(18px, 2.4vw, 28px);
+  border: 1px solid #262838;
+  border-radius: 14px;
+  background: linear-gradient(180deg, #15161d 0%, #121318 100%);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.03) inset,
+    0 18px 40px rgba(0, 0, 0, 0.35);
+  color: var(--kaf-text);
+  font-family: 'Inter', 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+  will-change: transform;
+}
+
+.kaf :focus-visible {
+  outline: 2px solid var(--kaf-accent-text);
+  outline-offset: 2px;
+}
+
+.kaf-oneline {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+/* ---- header ---- */
+.kaf-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid #22242f;
+}
+.kaf-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: rgba(139, 92, 246, 0.14);
+  border: 1px solid #3b2f66;
+  color: var(--kaf-accent-text);
+}
+.kaf-head-text {
+  flex: 1;
+  min-width: 0;
+}
+.kaf-head h3 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--kaf-text);
+}
+.kaf-head p {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--kaf-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kaf .kaf-close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--kaf-muted);
+  cursor: pointer;
+  transition:
+    background 0.15s,
+    color 0.15s,
+    border-color 0.15s;
+}
+.kaf .kaf-close:hover:not(:disabled) {
+  background: #1d1e26;
+  border-color: var(--kaf-line);
+  color: var(--kaf-text);
+}
+
+/* ---- fields ---- */
+.kaf-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.kaf-lbl-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.kaf .kaf-lbl {
+  display: inline;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--kaf-text-2);
+}
+.kaf-req {
+  margin-left: 2px;
+  color: var(--kaf-accent-text);
+}
+.kaf-stats {
+  font-size: 12px;
+  color: var(--kaf-placeholder);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.kaf-stats.on {
+  color: var(--kaf-accent-text);
+}
+.kaf-hint {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--kaf-muted);
+}
+.kaf-hint.warn {
+  color: var(--kaf-warn);
+}
+
+.kaf .kaf-input {
+  width: 100%;
+  height: 42px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--kaf-line);
+  background: var(--kaf-field);
+  font: inherit;
+  font-size: 14.5px;
+  color: var(--kaf-text);
+  outline: none;
+  box-shadow: none;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s,
+    background 0.15s;
+}
+.kaf .kaf-input::placeholder {
+  color: var(--kaf-placeholder);
+}
+.kaf .kaf-input:hover:not(:disabled) {
+  border-color: var(--kaf-line-h);
+  background: var(--kaf-field-h);
+}
+.kaf .kaf-input:focus,
+.kaf .kaf-input:focus-visible {
+  outline: none;
+  border-color: var(--kaf-accent);
+  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.38);
+  background: var(--kaf-field-h);
+}
+.kaf .kaf-input:disabled {
+  opacity: 0.6;
+}
+.kaf .kaf-textarea {
+  height: clamp(200px, 36vh, 420px);
+  padding: 12px 14px;
+  resize: vertical;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+/* ---- privacy note ---- */
+.kaf-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid #2a2440;
+  background: rgba(139, 92, 246, 0.07);
+  font-size: 12.5px;
+  color: var(--kaf-text-2);
+}
+.kaf-note svg {
+  flex: none;
+  color: var(--kaf-accent-text);
+}
+
+/* ---- actions ---- */
+.kaf-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 16px;
+  border-top: 1px solid #22242f;
+}
+.kaf-spacer {
+  flex: 1;
+}
+.kaf-kbd {
+  font-size: 12px;
+  color: var(--kaf-placeholder);
+  white-space: nowrap;
+}
+@media (max-width: 1180px) {
+  .kaf-kbd {
+    display: none;
+  }
+}
+.kaf .kaf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 16px;
+  border-radius: 10px;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    color 0.15s,
+    filter 0.15s;
+}
+.kaf .kaf-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.kaf .kaf-ghost {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--kaf-muted);
+  padding: 0 10px;
+}
+.kaf .kaf-ghost:hover:not(:disabled) {
+  color: var(--kaf-text);
+  background: #1a1b22;
+}
+.kaf .kaf-secondary {
+  border: 1px solid var(--kaf-line);
+  background: #17181f;
+  color: var(--kaf-text-2);
+}
+.kaf .kaf-secondary:hover:not(:disabled) {
+  border-color: var(--kaf-line-h);
+  color: var(--kaf-text);
+}
+.kaf .kaf-primary {
+  min-width: 150px;
+  border: 1px solid rgba(192, 132, 252, 0.35);
+  background: linear-gradient(135deg, #7c3aed 0%, #6366f1 100%);
+  color: #fff;
+  box-shadow: 0 4px 14px rgba(124, 58, 237, 0.28);
+}
+.kaf .kaf-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.kaf .kaf-primary:disabled {
+  opacity: 1;
+  background: #262733;
+  border-color: #30323f;
+  box-shadow: none;
+  color: #8d90a0;
+}
+.kaf-spin {
+  animation: kaf-spin 0.9s linear infinite;
+}
+@keyframes kaf-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kaf *,
+  .kaf *::before,
+  .kaf *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

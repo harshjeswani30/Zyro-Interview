@@ -1,0 +1,586 @@
+/* AI Source step (AiSourcePanel.tsx). Scoped under .asp*. Two accents only:
+   purple = selection / actions, green = connected / OK. Everything else is grey. */
+
+.asp {
+  --asp-card: #15161d;
+  --asp-card-2: #121318;
+  --asp-field: #191a21;
+  --asp-field-h: #1d1e26;
+  --asp-line: #262838;
+  --asp-line-2: #2e3040;
+  --asp-line-h: #3d3f52;
+  --asp-div: #22242f;
+  --asp-text: #ecedf2;
+  --asp-text-2: #c6c8d3;
+  --asp-muted: #9a9cab;
+  --asp-faint: #858899;
+  --asp-purple: #8b5cf6;
+  --asp-purple-strong: #7c3aed;
+  --asp-purple-text: #b69cff;
+  --asp-purple-bg: rgba(139, 92, 246, 0.12);
+  --asp-green: #22c55e;
+  --asp-green-text: #4ade80;
+  --asp-green-bg: rgba(34, 197, 94, 0.12);
+  width: 100%;
+  max-width: 880px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  color: var(--asp-text);
+  font-family: 'Inter', 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+}
+
+.asp :focus-visible {
+  outline: 2px solid var(--asp-purple-text);
+  outline-offset: 2px;
+}
+
+.asp-oneline {
+  display: block;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.asp-muted {
+  font-size: 12.5px;
+  color: var(--asp-faint);
+  white-space: nowrap;
+}
+.asp-spacer {
+  flex: 1;
+}
+
+/* ---- logos (neutral tiles, brand marks inside) ---- */
+.asp-logo,
+.asp-mode-logo {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--asp-line-2);
+  background: #1b1c24;
+}
+.asp-logo img,
+.asp-mode-logo img {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+}
+
+/* ---- 1. mode cards ---- */
+/* Both cards always side by side (also on a narrow window); taller so the title,
+   badge and description breathe. */
+.asp-modes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  /* room for the pills that sit on the cards' top border */
+  padding-top: 9px;
+}
+.asp .asp-mode {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+  min-height: 108px;
+  padding: 20px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--asp-line);
+  background: linear-gradient(180deg, var(--asp-card) 0%, var(--asp-card-2) 100%);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.15s,
+    background 0.15s,
+    box-shadow 0.15s;
+}
+.asp .asp-mode:hover {
+  border-color: var(--asp-line-h);
+}
+.asp .asp-mode.selected {
+  border-color: var(--asp-purple);
+  background: linear-gradient(180deg, #1b1630 0%, #151225 100%);
+  box-shadow: inset 0 0 0 1px var(--asp-purple);
+}
+.asp-mode-logo {
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
+}
+.asp-mode-logo img {
+  width: 24px;
+  height: 24px;
+}
+.asp-mode-logo-pair {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.asp-mode-logo-pair img {
+  width: 18px;
+  height: 18px;
+}
+.asp-mode-logo-pair img + img {
+  margin-left: -3px;
+}
+.asp-mode-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+/* Title words never wrap; only on a very narrow window does the badge drop below. */
+.asp-mode-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 13.5px;
+  font-weight: 650;
+  line-height: 1.3;
+  white-space: nowrap;
+  color: var(--asp-text);
+}
+/* Small status pill sitting ON the card's top border, near the right corner (it
+   straddles the line). Opaque fill so the border does not show through it. */
+.asp .asp-mode {
+  position: relative;
+}
+.asp-badge.asp-corner {
+  position: absolute;
+  top: 0;
+  right: 16px;
+  transform: translateY(-50%);
+  padding: 2px 9px;
+  font-size: 9.5px;
+  line-height: 1.5;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border-color: #5b46a3;
+  background: #1f1838;
+  color: #cbb8ff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+.asp-badge.asp-corner.ok {
+  border-color: rgba(34, 197, 94, 0.55);
+  background: #0f2418;
+  color: var(--asp-green-text);
+}
+.asp .asp-mode.selected .asp-badge.asp-corner:not(.ok) {
+  border-color: var(--asp-purple);
+}
+/* Always shown in full: wraps onto a second line on a narrow card instead of being
+   cut off (the card is tall enough for two lines). */
+.asp-mode-sub {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--asp-muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.asp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid #4b3a86;
+  background: var(--asp-purple-bg);
+  color: var(--asp-purple-text);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+.asp-badge.ok {
+  border-color: rgba(34, 197, 94, 0.4);
+  background: var(--asp-green-bg);
+  color: var(--asp-green-text);
+}
+.asp-radio {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.5px solid var(--asp-line-h);
+  color: #fff;
+  transition:
+    background 0.15s,
+    border-color 0.15s;
+}
+.asp-mode.selected .asp-radio {
+  background: var(--asp-purple-strong);
+  border-color: var(--asp-purple-strong);
+}
+.asp .asp-mode.locked .asp-mode-logo,
+.asp .asp-mode.locked .asp-mode-sub {
+  opacity: 0.6;
+}
+
+/* ---- 2. detail card ---- */
+.asp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: clamp(16px, 2.4vh, 22px) clamp(16px, 2.2vw, 24px);
+  border: 1px solid var(--asp-line);
+  border-radius: 14px;
+  background: linear-gradient(180deg, var(--asp-card) 0%, var(--asp-card-2) 100%);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.03) inset,
+    0 8px 24px rgba(0, 0, 0, 0.25);
+}
+.asp-card-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--asp-div);
+}
+.asp-card-head-text {
+  flex: 1;
+  min-width: 0;
+}
+.asp-card-head h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--asp-text);
+}
+.asp-card-head p {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  color: var(--asp-muted);
+}
+.asp-live {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--asp-green);
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18);
+}
+
+/* pills */
+.asp-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid var(--asp-line-2);
+  color: var(--asp-muted);
+  background: transparent;
+}
+.asp-pill.ok {
+  border-color: rgba(34, 197, 94, 0.4);
+  background: var(--asp-green-bg);
+  color: var(--asp-green-text);
+}
+.asp-pill.busy {
+  border-color: #4b3a86;
+  background: var(--asp-purple-bg);
+  color: var(--asp-purple-text);
+}
+
+/* gateway models */
+.asp-models {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 1180px) {
+  .asp-models {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.asp-model {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--asp-line);
+  background: var(--asp-field);
+}
+.asp-model-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.asp-model-text b {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--asp-text);
+}
+.asp-model-text span {
+  font-size: 12.5px;
+  color: var(--asp-muted);
+}
+
+/* own-account providers */
+.asp-providers {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.asp-prov {
+  border-radius: 12px;
+  border: 1px solid var(--asp-line);
+  background: var(--asp-field);
+  transition: border-color 0.15s;
+}
+.asp-prov:hover {
+  border-color: var(--asp-line-h);
+}
+.asp-prov.connected {
+  border-color: rgba(34, 197, 94, 0.32);
+}
+.asp-prov.open {
+  border-color: #4b3a86;
+}
+.asp-prov-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px 8px 8px;
+}
+.asp .asp-prov-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.asp-prov-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.asp-prov-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.asp-prov-title b {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--asp-text);
+}
+.asp-prov-models {
+  font-size: 12px;
+  color: var(--asp-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.asp-prov-sub {
+  font-size: 12.5px;
+  color: var(--asp-muted);
+}
+.asp-chev {
+  flex: none;
+  color: var(--asp-faint);
+  transition: transform 0.2s;
+}
+.asp-chev.open {
+  transform: rotate(180deg);
+}
+.asp-prov-body {
+  overflow: hidden;
+  border-top: 1px solid var(--asp-div);
+}
+.asp-steps {
+  list-style: none;
+  margin: 0;
+  padding: 12px 14px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.asp-steps li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--asp-text-2);
+}
+.asp-step-num {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--asp-purple-bg);
+  border: 1px solid #4b3a86;
+  color: var(--asp-purple-text);
+  font-size: 11px;
+  font-weight: 700;
+}
+.asp-prov-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px 12px;
+}
+.asp .asp-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--asp-purple-text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.asp .asp-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* buttons */
+.asp .asp-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  min-width: 104px;
+  padding: 0 14px;
+  border-radius: 9px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    color 0.15s,
+    filter 0.15s;
+}
+.asp .asp-btn:disabled {
+  cursor: progress;
+  opacity: 0.75;
+}
+.asp .asp-btn-primary {
+  border: 1px solid rgba(192, 132, 252, 0.35);
+  background: linear-gradient(135deg, #7c3aed 0%, #6d4aed 100%);
+  color: #fff;
+}
+.asp .asp-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+.asp .asp-btn-ghost {
+  border: 1px solid var(--asp-line-2);
+  background: #17181f;
+  color: var(--asp-text-2);
+}
+.asp .asp-btn-ghost:hover:not(:disabled) {
+  border-color: var(--asp-line-h);
+  color: var(--asp-text);
+}
+/* Disconnect: same colours as the window close (×) button in the header
+   (.ov-action-btn.close): light red at rest, solid red on hover. */
+.asp .asp-btn-danger {
+  min-width: 0;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  background: rgba(239, 68, 68, 0.15);
+  color: #f87171;
+}
+.asp .asp-btn-danger:hover,
+.asp .asp-btn-danger:focus-visible {
+  border-color: #ef4444;
+  background: #ef4444;
+  color: #fff;
+}
+
+/* privacy facts */
+.asp-facts {
+  list-style: none;
+  margin: 0;
+  padding: 12px 0 0;
+  border-top: 1px solid var(--asp-div);
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 1180px) {
+  .asp-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.asp-facts li {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--asp-muted);
+}
+.asp-facts svg {
+  flex: none;
+  color: var(--asp-green-text);
+}
+
+.asp-spin {
+  animation: asp-spin 0.9s linear infinite;
+}
+@keyframes asp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .asp *,
+  .asp *::before,
+  .asp *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

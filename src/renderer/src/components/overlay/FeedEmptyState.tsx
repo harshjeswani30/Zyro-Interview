@@ -28,29 +28,35 @@ function FeedEmptyStateBase({ autoMode }: FeedEmptyStateProps): React.ReactEleme
             <div className="hints">
                 <span>
                     <kbd>Ctrl</kbd>
+                    <kbd>Shift</kbd>
                     <kbd>Space</kbd> Listen
                 </span>
                 <span>
                     <kbd>Ctrl</kbd>
+                    <kbd>Shift</kbd>
                     <kbd>S</kbd> Capture
                 </span>
                 <span>
                     <kbd>Ctrl</kbd>
+                    <kbd>Shift</kbd>
                     <kbd>A</kbd> Mode
                 </span>
-                {/* Ctrl+B, not Ctrl+M: B is registered as an OS-level global shortcut in
-                    the main process, so it works while the meeting app has focus. Ctrl+M
-                    only collapses the deck and only when the overlay is focused, so it
-                    stays on the minimize button's own tooltip instead. */}
+                <span>
+                    <kbd>Ctrl</kbd>
+                    <kbd>Shift</kbd>
+                    <kbd>M</kbd> Min
+                </span>
                 <span>
                     <kbd>Ctrl</kbd>
                     <kbd>B</kbd> Hide
                 </span>
                 <span>
                     <kbd>Ctrl</kbd>
+                    <kbd>Shift</kbd>
                     <kbd>⌫</kbd> Clear
                 </span>
                 <span>
+                    <kbd>Ctrl</kbd>
                     <kbd>←</kbd>
                     <kbd>→</kbd> History
                 </span>

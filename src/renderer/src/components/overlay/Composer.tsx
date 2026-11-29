@@ -7,6 +7,8 @@ export interface ComposerProps {
     onChange: (v: string) => void
     onSubmit: () => void
     inputRef?: React.Ref<HTMLInputElement>
+    onInputFocusRequest?: () => void
+    onInputBlurRelease?: () => void
 }
 
 /** Manual-mode question input pinned to the bottom of the feed. */
@@ -15,7 +17,9 @@ export function Composer({
     disabled,
     onChange,
     onSubmit,
-    inputRef
+    inputRef,
+    onInputFocusRequest,
+    onInputBlurRelease
 }: ComposerProps): React.ReactElement {
     const handleSubmit = (e: React.FormEvent<HTMLFormElement>): void => {
         e.preventDefault()
@@ -36,6 +40,12 @@ export function Composer({
                     autoComplete="off"
                     value={value}
                     disabled={disabled}
+                    onPointerDown={() => {
+                        if (!disabled) onInputFocusRequest?.()
+                    }}
+                    onBlur={() => {
+                        onInputBlurRelease?.()
+                    }}
                     onChange={(e) => onChange(e.target.value)}
                 />
                 <button

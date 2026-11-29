@@ -1,6 +1,6 @@
 // humanLikeness.ts - Natively-style Anti-AI Tells & Human Speech Enforcer
 
-import { type LanguageCode, exampleFillerFor } from './languagePolicy'
+import { type LanguageCode } from './languagePolicy'
 
 const BUZZWORD_REPLACEMENTS: [RegExp, string][] = [
   [/\bdelve into\b/gi, 'explore'],
@@ -59,8 +59,9 @@ export function normalizeBulletFormatting(text: string): string {
       line = line.replace(/^(\s*)(?:→|=>|>>)\s+/, '$1- ')
 
       // "-Point" with no space after the marker breaks the list parse. Only a
-      // letter counts, so "---" rules and "-5 items" are left alone.
-      line = line.replace(/^(\s*)-(?=[A-Za-z])/, '$1- ')
+      // letter counts, so "---" rules and "-5 items" are left alone. \p{L} so a
+      // Cyrillic / accented / kana bullet is fixed the same as a Latin one.
+      line = line.replace(/^(\s*)-(?=\p{L})/u, '$1- ')
 
       // Leading emoji / icon prefix inside a bullet (the UI adds no symbols and
       // the answer body should not either).
@@ -127,27 +128,12 @@ export function enforceHumanLikeness(
   // 3. Canonicalise the bullet markers before anything is appended.
   text = normalizeBulletFormatting(text)
 
-  // 4. Ensure definition questions have a real-world example if required and missing.
-  // The filler is language-aware: we only inject when we have a safe connector for
-  // the answer language (English / Hinglish today). For any other language we SKIP
-  // rather than append an English sentence into a non-English answer.
-  if (requiresExample && !text.includes('```')) {
-    const filler = exampleFillerFor(responseLang)
-    const hasExampleCue =
-      /\b(for example|for instance|a real example|such as|like when|jaise ki|jaise|example ke liye|udaharan|maslan|maan lo)\b/i.test(
-        text
-      )
-    if (filler && !hasExampleCue && text.length > 30) {
-      // Append as its own point so the bullet layout survives.
-      const isBulleted = /^\s*-\s+/m.test(text)
-      const body =
-        responseLang === 'hi'
-          ? 'real-world usage mein yeh processing ko streamline karta hai aur unexpected failures rokta hai.'
-          : 'in practical usage, this helps streamline processing and prevent unexpected failures.'
-      const sentence = `${filler}${body}`
-      text += isBulleted ? `\n- ${sentence}` : ` ${sentence}`
-    }
-  }
+  // 4. (Removed) This step used to append a canned bullet, "For example, in practical
+  // usage, this helps streamline processing and prevent unexpected failures.", to any
+  // answer without an example cue. It said nothing about the question and read as
+  // obvious filler. The prompt's EXAMPLE RULE asks the model for a real example instead.
+  void requiresExample
+  void responseLang
 
   return text
 }

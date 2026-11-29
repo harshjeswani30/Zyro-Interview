@@ -6,3 +6,12 @@ allowBuilds:
   electron-winstaller: true
   esbuild: true
   koffi: true
+  # transformers.js (on-device RAG embeddings) deps: prebuilt binaries ship in the
+  # packages; their install scripts only fetch Linux CUDA / rebuild from source.
+  onnxruntime-node: false
+  protobufjs: false
+  sharp: false
+
+# Same as .npmrc shamefully-hoist (pnpm 11 reads settings from this file, not .npmrc).
+# electron-builder needs the flat node_modules layout CI (pnpm 9) produces.
+shamefullyHoist: true
