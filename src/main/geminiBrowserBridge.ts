@@ -57,27 +57,16 @@ async function ensureReady(signal?: AbortSignal): Promise<BrowserWindow | null> 
     needsFreshChat = false
   }
   if (loading) { await loading; loading = null }
-  if (signal?.aborted) {
-    try {
-      const html = await win?.webContents.executeJavaScript('document.documentElement.outerHTML')
-      require('fs').writeFileSync('gemini-html.txt', html)
-      console.log('Saved DOM on outer abort')
-    } catch(e) { console.log('Outer DOM dump failed:', e) }
-    return null
-  }
+  // No DOM dumps to disk on any path below: the page is the user's signed-in
+  // Gemini, so its HTML carries their chats and account, and a plain file in the
+  // working directory is readable by anything on the machine.
+  if (signal?.aborted) return null
   const w = win
   if (!w || w.isDestroyed()) return null
 
   const deadline = Date.now() + COMPOSER_WAIT_MS
   while (Date.now() < deadline) {
-    if (signal?.aborted) {
-      try {
-        const html = await w.webContents.executeJavaScript('document.documentElement.outerHTML')
-        require('fs').writeFileSync('gemini-html.txt', html)
-        console.log('Saved DOM on abort')
-      } catch(e) { console.log('DOM dump failed:', e) }
-      return null
-    }
+    if (signal?.aborted) return null
     // Redirect to login page means not signed in
     const onLogin = await w.webContents.executeJavaScript(
       `location.href.includes('/signin') || location.href.includes('accounts.google.com')`
@@ -95,15 +84,8 @@ async function ensureReady(signal?: AbortSignal): Promise<BrowserWindow | null> 
       signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(undefined) }, { once: true })
     })
   }
-  
-  try {
-    const html = await w.webContents.executeJavaScript('document.documentElement.outerHTML')
-    require('fs').writeFileSync('gemini-html.txt', html)
-    console.log('Saved DOM successfully')
-  } catch (e) {
-    console.log('Failed to save DOM:', e)
-  }
 
+  console.warn('[Gemini] composer not found before the deadline')
   return null
 }
 

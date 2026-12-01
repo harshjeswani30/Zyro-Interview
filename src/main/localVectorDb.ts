@@ -29,23 +29,68 @@ const SEMANTIC_RATIO = 0.9
 const SEMANTIC_KEYWORD_WEIGHT = 0.5 / 3
 const EMBED_BATCH = 16
 
+/**
+ * The store holds the user's resume and notes as plain text, so on disk it is
+ * encrypted with Electron's safeStorage (DPAPI on Windows, Keychain on macOS) in
+ * `zyro_local_vectors.enc`. Where safeStorage is unavailable (no OS keyring, and
+ * in tests) it falls back to the old plain `zyro_local_vectors.json`. A plain file
+ * left by an older build is migrated to the encrypted one and deleted.
+ *
+ * Loading is lazy: the singleton is built at import time, before `app.ready`, and
+ * safeStorage cannot decrypt until then. Every public entry point calls
+ * `ensureLoaded()`; all of them run from IPC or after the embedder is ready.
+ */
+const ENCRYPTED_FILE = 'zyro_local_vectors.enc'
+const LEGACY_PLAIN_FILE = 'zyro_local_vectors.json'
+
 export class LocalVectorDb {
-  private filePath: string
+  private encPath: string
+  private plainPath: string
   private data: VectorStoreData = { chunks: [] }
+  private loaded = false
+  /** Set when an encrypted store exists but cannot be decrypted right now: never overwrite it. */
+  private writeBlocked = false
   private embedding = false
   private embedAgain = false
 
   constructor(private readonly embedder: Pick<SemanticEmbedder, 'ready' | 'embed'> = semanticEmbedder) {
     const app = electron?.app
     const userDataPath = app?.getPath ? app.getPath('userData') : process.cwd()
-    this.filePath = path.join(userDataPath, 'zyro_local_vectors.json')
+    this.encPath = path.join(userDataPath, ENCRYPTED_FILE)
+    this.plainPath = path.join(userDataPath, LEGACY_PLAIN_FILE)
+  }
+
+  private canEncrypt(): boolean {
+    try {
+      return !!electron?.safeStorage?.isEncryptionAvailable()
+    } catch {
+      return false
+    }
+  }
+
+  private ensureLoaded(): void {
+    if (this.loaded) return
+    this.loaded = true
     this.load()
+  }
+
+  private readStore(): { raw: string | null; fromPlain: boolean } {
+    if (fs.existsSync(this.encPath)) {
+      if (!this.canEncrypt()) {
+        console.error('[LocalVectorDb] Encrypted store present but safeStorage is unavailable; leaving it untouched.')
+        this.writeBlocked = true
+        return { raw: null, fromPlain: false }
+      }
+      return { raw: electron.safeStorage.decryptString(fs.readFileSync(this.encPath)), fromPlain: false }
+    }
+    if (fs.existsSync(this.plainPath)) return { raw: fs.readFileSync(this.plainPath, 'utf-8'), fromPlain: true }
+    return { raw: null, fromPlain: false }
   }
 
   private load(): void {
     try {
-      if (fs.existsSync(this.filePath)) {
-        const raw = fs.readFileSync(this.filePath, 'utf-8')
+      const { raw, fromPlain } = this.readStore()
+      if (raw) {
         this.data = JSON.parse(raw)
         // Migration: if embeddings were generated with old 128-dim, clear them
         // (new embeddings are 256-dim for better Hindi/multilingual support)
@@ -59,16 +104,27 @@ export class LocalVectorDb {
           for (const c of this.data.chunks || []) delete c.semantic
           this.data.semanticModel = EMBED_MODEL.id
         }
+        // An older build's plain-text store: rewrite it encrypted (save() deletes the plain file).
+        if (fromPlain && this.canEncrypt()) this.save()
       }
     } catch (err) {
       console.error('[LocalVectorDb] Error loading vector file:', err)
       this.data = { chunks: [] }
+      // Unreadable encrypted store (e.g. a different OS user's key): keep it, don't clobber it.
+      if (fs.existsSync(this.encPath)) this.writeBlocked = true
     }
   }
 
   private save(): void {
+    if (this.writeBlocked) return
     try {
-      fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2), 'utf-8')
+      const json = JSON.stringify(this.data)
+      if (this.canEncrypt()) {
+        fs.writeFileSync(this.encPath, electron.safeStorage.encryptString(json))
+        if (fs.existsSync(this.plainPath)) fs.unlinkSync(this.plainPath)
+      } else {
+        fs.writeFileSync(this.plainPath, json, 'utf-8')
+      }
     } catch (err) {
       console.error('[LocalVectorDb] Error saving vector file:', err)
     }
@@ -107,6 +163,7 @@ export class LocalVectorDb {
 
   // Index text by splitting into semantic chunks (~300 chars)
   public indexContent(source: string, content: string): number {
+    this.ensureLoaded()
     if (!content || !content.trim()) return 0
 
     // Filter out old chunks from same source
@@ -157,6 +214,7 @@ export class LocalVectorDb {
    * background; search keeps using the hash path until the searched pool is covered.
    */
   public async embedPending(): Promise<void> {
+    this.ensureLoaded()
     if (!this.embedder.ready) return
     if (this.embedding) {
       this.embedAgain = true
@@ -202,6 +260,7 @@ export class LocalVectorDb {
   //     cosine of multilingual embeddings + a light keyword boost;
   //   - otherwise the original hash embedding + keyword boost, unchanged.
   public async search(query: string, topK: number = 3, sources?: string[]): Promise<string[]> {
+    this.ensureLoaded()
     if (!query || !query.trim() || this.data.chunks.length === 0) return []
     const pool = sources ? this.data.chunks.filter((c) => sources.includes(c.source)) : this.data.chunks
     if (pool.length === 0) return []
@@ -242,6 +301,7 @@ export class LocalVectorDb {
   }
 
   public clearSource(source: string): void {
+    this.ensureLoaded()
     this.data.chunks = this.data.chunks.filter((c) => c.source !== source)
     this.save()
   }

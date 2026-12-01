@@ -85,14 +85,9 @@ async function ensureReady(signal?: AbortSignal): Promise<BrowserWindow | null> 
     })
   }
 
-  // Composer never appeared — dump the DOM so the live markup can be inspected.
-  try {
-    const html = await w.webContents.executeJavaScript('document.documentElement.outerHTML')
-    require('fs').writeFileSync('glm-html.txt', html)
-    console.log('[GLM] composer not found; saved DOM to glm-html.txt')
-  } catch (e) {
-    console.log('[GLM] DOM dump failed:', e)
-  }
+  // Composer never appeared. Deliberately no DOM dump to disk: the page is the
+  // user's signed-in GLM, so its HTML carries their chats and account.
+  console.warn('[GLM] composer not found before the deadline')
   return null
 }
 
