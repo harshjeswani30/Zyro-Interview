@@ -1,4 +1,5 @@
 import React, { useState, useCallback, useEffect } from 'react'
+import { createPortal } from 'react-dom'
 import { motion, AnimatePresence, MotionConfig } from 'framer-motion'
 import { parseResumePDF, refineResumeWithAI, initAI, SessionData } from '../services/aiService'
 import {
@@ -33,6 +34,9 @@ import {
   type ProfileValues
 } from './profileWizardModel'
 import '../assets/aiSource.css'
+
+/** Width of the sidebar's quick menu (Terms / Privacy / Help), in px. */
+const QUICK_MENU_WIDTH = 200
 
 const HAMBURGER_VARIANTS = {
   top: {
@@ -354,6 +358,8 @@ export default function SetupPage({
   const [profileStepDir, setProfileStepDir] = useState<1 | -1>(1)
   const [isSidebarMenuOpen, setIsSidebarMenuOpen] = useState(false)
   const menuContainerRef = React.useRef<HTMLDivElement>(null)
+  const quickMenuRef = React.useRef<HTMLDivElement>(null)
+  const [quickMenuPos, setQuickMenuPos] = useState<{ top: number; left: number } | null>(null)
   const [interviewContent, setInterviewContent] = useState('')
   // Which stage of adding a resume is running (shown on the Parse/Save button).
   const [resumeStage, setResumeStage] = useState<ResumeBusyStage>(null)
@@ -523,7 +529,10 @@ export default function SetupPage({
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
-      if (menuContainerRef.current && !menuContainerRef.current.contains(event.target as Node)) {
+      const target = event.target as Node
+      // The menu itself is portalled to <body>, so it is outside menuContainerRef.
+      if (quickMenuRef.current?.contains(target)) return
+      if (menuContainerRef.current && !menuContainerRef.current.contains(target)) {
         setIsSidebarMenuOpen(false)
       }
     }
@@ -534,6 +543,23 @@ export default function SetupPage({
       document.removeEventListener('mousedown', handleClickOutside)
     }
   }, [isSidebarMenuOpen])
+
+  // The quick menu is rendered into <body> (see below) because the sidebar clips
+  // its overflow and the main content stacks above it, which cut the menu off at
+  // the sidebar's right edge. So it is placed in viewport coordinates, under the
+  // hamburger, and kept inside the window.
+  const placeQuickMenu = useCallback(() => {
+    const r = menuContainerRef.current?.getBoundingClientRect()
+    if (!r) return
+    setQuickMenuPos({ top: r.bottom + 8, left: Math.max(8, Math.min(r.left, window.innerWidth - QUICK_MENU_WIDTH - 8)) })
+  }, [])
+
+  useEffect(() => {
+    if (!isSidebarMenuOpen) return
+    placeQuickMenu()
+    window.addEventListener('resize', placeQuickMenu)
+    return () => window.removeEventListener('resize', placeQuickMenu)
+  }, [isSidebarMenuOpen, placeQuickMenu])
 
   // -- Wire up auto-update events ------------------------------
   useEffect(() => {
@@ -1147,9 +1173,10 @@ export default function SetupPage({
                 }}
               />
 
-              {/* Quick Flyout Dropdown Menu */}
+              {/* Quick Flyout Dropdown Menu — portalled to <body> so the sidebar cannot clip it */}
+              {createPortal(
               <AnimatePresence>
-                {isSidebarMenuOpen && (
+                {isSidebarMenuOpen && quickMenuPos && (
                   <>
                     <div
                       className="no-drag"
@@ -1163,16 +1190,18 @@ export default function SetupPage({
                       }}
                     />
                     <motion.div
+                      ref={quickMenuRef}
                       className="sidebar-quick-menu no-drag"
                       initial={{ opacity: 0, y: -4, scale: 0.95 }}
                       animate={{ opacity: 1, y: 0, scale: 1 }}
                       exit={{ opacity: 0, y: -4, scale: 0.95 }}
                       transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
                       style={{
-                        position: 'absolute',
-                        top: 'calc(100% + 8px)',
-                        left: '0px',
-                        width: '200px',
+                        position: 'fixed',
+                        top: quickMenuPos.top,
+                        left: quickMenuPos.left,
+                        width: `${QUICK_MENU_WIDTH}px`,
+                        transformOrigin: 'top left',
                         zIndex: 999999,
                         pointerEvents: 'auto'
                       }}
@@ -1225,7 +1254,9 @@ export default function SetupPage({
                   </motion.div>
                 </>
               )}
-            </AnimatePresence>
+            </AnimatePresence>,
+              document.body
+              )}
           </div>
         </div>
 
