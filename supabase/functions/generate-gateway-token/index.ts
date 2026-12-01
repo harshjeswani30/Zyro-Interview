@@ -4,6 +4,20 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { resolveEntitlement } from '../_shared/entitlement.ts'
+import { claimTrialDevice, readDeviceHash } from '../_shared/trialDevice.ts'
+
+// New sb_secret_ keys ship as SUPABASE_SECRET_KEYS, a JSON dict keyed by
+// name. Fall back to the legacy service_role JWT until it is deactivated.
+function serviceRoleKey(): string {
+  const raw = Deno.env.get('SUPABASE_SECRET_KEYS')
+  if (raw) {
+    try {
+      const key = (JSON.parse(raw) as Record<string, string>)['default']
+      if (key) return key
+    } catch { /* malformed JSON — fall back to the legacy key */ }
+  }
+  return Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
+}
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!
 // Must match GATEWAY_HMAC_SECRET in your Cloudflare Worker secrets
@@ -120,7 +134,19 @@ Deno.serve(async (req: Request) => {
     )
   }
 
-  // 3. Check subscription / trial status
+  // 3. Desktop app on a device: apply the device-bound trial rule before reading the
+  //    trial counter (another account already had the trial on this computer →
+  //    this account's trial is marked spent). No header (website / old builds) → no-op.
+  const deviceHash = readDeviceHash(req)
+  let trialClaim = 'skipped'
+  if (deviceHash) {
+    const admin = createClient(SUPABASE_URL, serviceRoleKey(), {
+      auth: { persistSession: false, autoRefreshToken: false }
+    })
+    trialClaim = await claimTrialDevice(admin, userId, deviceHash)
+  }
+
+  // 4. Check subscription / trial status
   const { data: profile, error: profileError } = await supabase
     .from('profiles')
     .select('trial_seconds_used, sessions_balance, unlimited_expires_at')
@@ -154,7 +180,15 @@ Deno.serve(async (req: Request) => {
 
   if (trialExpired) {
     return new Response(
-      JSON.stringify({ error: 'trial_expired', message: 'Free trial has ended. Please upgrade.' }),
+      JSON.stringify(
+        trialClaim === 'device_used'
+          ? {
+              error: 'trial_expired',
+              reason: 'device_trial_used',
+              message: 'The free trial was already used on this computer. Please choose a plan.'
+            }
+          : { error: 'trial_expired', message: 'Free trial has ended. Please upgrade.' }
+      ),
       { status: 403 }
     )
   }

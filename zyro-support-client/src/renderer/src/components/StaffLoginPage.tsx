@@ -7,7 +7,7 @@ import {
   LogIn,
   CheckCircle2,
 } from 'lucide-react'
-import { supabase, loadStaffSession } from '../lib/supabase'
+import { supabase } from '../lib/supabase'
 
 export default function StaffLoginPage(): React.JSX.Element {
   // SECURITY (audit C10): the Sign Up tab is gone. Staff accounts are
@@ -49,7 +49,8 @@ export default function StaffLoginPage(): React.JSX.Element {
     }
   }
 
-  // 2. Email + password sign-in (runs in the main process — audit C3)
+  // 2. Email + password sign-in with the publishable key — no service key involved.
+  //    What a signed-in user may do is decided server-side by staff-desk.
   const handleEmailAuth = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!email.trim() || !password.trim()) return
@@ -59,13 +60,13 @@ export default function StaffLoginPage(): React.JSX.Element {
     setSuccessMsg('')
 
     try {
-      const { user, session } = await window.staffApi.login({
-        email: email.trim(),
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: email.trim().toLowerCase(),
         password: password.trim()
       })
+      if (error) throw error
 
-      if (user && session) {
-        await loadStaffSession(session)
+      if (data.user && data.session) {
         setSuccessMsg('Signed in. Opening your support desk…')
       }
     } catch (err: any) {

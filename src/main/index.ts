@@ -35,6 +35,7 @@ import { disposeChatGptBridge, probeChatGptSession } from './chatgptBrowserBridg
 import { disposeClaudeBridge } from './claudeBrowserBridge'
 import { disposeGeminiBridge, probeGeminiSession } from './geminiBrowserBridge'
 import { disposeGlmBridge, probeGlmSession } from './glmBrowserBridge'
+import { deviceHeader } from './deviceId'
 import {
   createInitialUpdaterState,
   onDownloadProgressState,
@@ -472,6 +473,8 @@ async function fetchGatewayToken(): Promise<string> {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${accessToken}`,
         apikey: SUPABASE_ANON_KEY,
+        // Device-bound free trial: the server grants the trial once per computer.
+        ...(await deviceHeader()),
       },
       body: requestedScope === 'stt' ? JSON.stringify({ scope: 'stt' }) : undefined,
     }
@@ -1628,10 +1631,13 @@ function setupIPC(): void {
     }
 
     // Use Edge Function — identity derived from JWT server-side, no service_role in client
+    // x-zyro-device: first sign-in on a computer grants that computer's free trial
+    // (or marks it spent if another account already had it) — see deviceId.ts.
     let res = await fetch(`${SUPABASE_URL}/functions/v1/get-profile`, {
       headers: {
         apikey: SUPABASE_ANON_KEY,
-        Authorization: `Bearer ${token}`
+        Authorization: `Bearer ${token}`,
+        ...(await deviceHeader())
       }
     })
 
@@ -1643,7 +1649,8 @@ function setupIPC(): void {
         res = await fetch(`${SUPABASE_URL}/functions/v1/get-profile`, {
           headers: {
             apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${supabaseAccessToken}`
+            Authorization: `Bearer ${supabaseAccessToken}`,
+            ...(await deviceHeader())
           }
         })
       }

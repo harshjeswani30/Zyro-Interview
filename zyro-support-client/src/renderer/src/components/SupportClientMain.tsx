@@ -18,6 +18,7 @@ import {
   Trash2
 } from 'lucide-react'
 import { supabase } from '../lib/supabase'
+import { staffApi } from '../lib/staffApi'
 
 interface StaffPermission {
   id?: string
@@ -95,8 +96,8 @@ export function SupportClientMain(): React.JSX.Element {
       }
       setCurrentUser(user)
 
-      // Privileged read runs in the main process (audit C3) — by id, healing by email.
-      const permData = await window.staffApi.getPermissions(user.id, user.email || undefined)
+      // The staff-desk edge function reads the caller's own row from their session.
+      const permData = await staffApi.getPermissions()
 
       if (permData) {
         const allRevoked =
@@ -141,7 +142,7 @@ export function SupportClientMain(): React.JSX.Element {
 
     const pollInterval = setInterval(() => {
       loadUserAndPermissions(false)
-    }, 2000)
+    }, 30000) // permissions change rarely; each poll is an edge-function call
 
     return () => {
       clearInterval(pollInterval)
@@ -160,7 +161,8 @@ export function SupportClientMain(): React.JSX.Element {
     if (allowed.length === 0) return
 
     try {
-      const data = await window.staffApi.listTickets(allowed)
+      // The server picks the categories from the caller's permissions.
+      const data = await staffApi.listTickets()
 
       if (data) {
         setTicketsCache(prev => {
@@ -192,7 +194,7 @@ export function SupportClientMain(): React.JSX.Element {
     // realtime channel (the service client no longer lives in the renderer).
     const pollInterval = setInterval(() => {
       fetchTickets()
-    }, 3000)
+    }, 10000) // ticket list via staff-desk (edge-function quota)
 
     return () => {
       clearInterval(pollInterval)
@@ -202,7 +204,7 @@ export function SupportClientMain(): React.JSX.Element {
   // 3. Fetch messages for selected ticket
   const fetchMessages = async (ticketId: string) => {
     try {
-      const data = await window.staffApi.getTicketMessages(ticketId)
+      const data = await staffApi.getTicketMessages(ticketId)
 
       if (data) {
         setMessagesCache(prev => ({ ...prev, [ticketId]: data }))
@@ -219,7 +221,7 @@ export function SupportClientMain(): React.JSX.Element {
     // Polling for instant chat feel
     const pollInterval = setInterval(() => {
       fetchMessages(selectedTicket.id)
-    }, 2000)
+    }, 5000) // open thread via staff-desk (edge-function quota)
 
     return () => {
       clearInterval(pollInterval)
@@ -251,24 +253,18 @@ export function SupportClientMain(): React.JSX.Element {
 
     setIsSending(true)
     try {
-      await window.staffApi.sendTicketReply({
+      await staffApi.sendTicketReply({
         ticketId: selectedTicket.id,
-        senderId: currentUser.id,
-        senderEmail: currentUser.email,
         message: replyText.trim()
       })
 
-      // Trigger email notification to user via Edge Function (main process).
-      // Forwards the staff member's own JWT — send-ticket-reply verifies it
-      // server-side (audit C4) and no longer accepts the service key alone.
+      // Email the customer. send-ticket-reply verifies this staff session and
+      // looks the recipient up from the ticket itself.
       try {
-        const { data: { session } } = await supabase.auth.getSession()
-        await window.staffApi.notifyTicketEmail({
+        await staffApi.notifyTicketEmail({
           ticketId: selectedTicket.id,
-          userEmail: selectedTicket.user_email,
           subject: selectedTicket.subject,
-          replyText: replyText.trim(),
-          staffJwt: session?.access_token
+          replyText: replyText.trim()
         })
       } catch (emailErr: any) {
         console.error('[TicketReply] Email invocation failed:', emailErr)
@@ -287,7 +283,7 @@ export function SupportClientMain(): React.JSX.Element {
         ticketUpdate.assignedStaffEmail = currentUser.email
       }
 
-      await window.staffApi.updateTicket({
+      await staffApi.updateTicket({
         ticketId: selectedTicket.id,
         status: ticketUpdate.status,
         assignedStaffEmail: ticketUpdate.assignedStaffEmail
@@ -340,7 +336,7 @@ export function SupportClientMain(): React.JSX.Element {
         statusValue = status
       }
 
-      await window.staffApi.updateTicket({
+      await staffApi.updateTicket({
         ticketId: selectedTicket.id,
         status: statusValue,
         assignedStaffEmail,
@@ -364,14 +360,11 @@ export function SupportClientMain(): React.JSX.Element {
       // If ticket resolved/closed, dispatch closure email notification to customer
       if (status === 'resolved' || status === 'closed') {
         try {
-          const { data: { session } } = await supabase.auth.getSession()
-          await window.staffApi.notifyTicketEmail({
+          await staffApi.notifyTicketEmail({
             ticketId: selectedTicket.id,
-            userEmail: selectedTicket.user_email,
             subject: selectedTicket.subject,
             replyText: `Your support ticket #${selectedTicket.id.slice(0, 8)} has been successfully resolved and closed by our Customer Support Team. If you have further questions or require additional assistance, please submit a new ticket on our website.`,
-            isClosedOrResolved: true,
-            staffJwt: session?.access_token
+            isClosedOrResolved: true
           })
         } catch (_e) {}
       }
@@ -389,8 +382,8 @@ export function SupportClientMain(): React.JSX.Element {
     const targetCategory = ticketToDelete.category
 
     try {
-      // Main process deletes the thread and the ticket in one handler.
-      await window.staffApi.deleteTicket(targetId)
+      // staff-desk deletes the thread and the ticket in one call.
+      await staffApi.deleteTicket(targetId)
 
       // 3. Clean from cache immediately
       setTicketsCache((prev) => {

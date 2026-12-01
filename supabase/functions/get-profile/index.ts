@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.98.0"
+import { claimTrialDevice, readDeviceHash } from "../_shared/trialDevice.ts"
 
 // New sb_secret_ keys ship as SUPABASE_SECRET_KEYS, a JSON dict keyed by
 // name. Fall back to the legacy service_role JWT until it is deactivated.
@@ -17,7 +18,7 @@ function serviceRoleKey(): string {
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-zyro-device',
 }
 
 serve(async (req) => {
@@ -56,7 +57,8 @@ serve(async (req) => {
     }
 
     // 3. Auto-initialize profile if it doesn't exist yet (first login)
-    if (!profile) {
+    let current = profile
+    if (!current) {
       const { data: newProfile, error: createError } = await admin
         .from('profiles')
         .insert({ id: user.id, sessions_balance: 0, trial_seconds_used: 0 })
@@ -66,10 +68,22 @@ serve(async (req) => {
       if (createError) {
         return new Response(JSON.stringify({ error: createError.message }), { status: 500, headers })
       }
-      return new Response(JSON.stringify(newProfile), { status: 200, headers })
+      current = newProfile
     }
 
-    return new Response(JSON.stringify(profile), { status: 200, headers })
+    // 4. Desktop sign-in on a device: grant (or deny) the device-bound free trial.
+    //    The app calls this right after login, so the trial shows up immediately.
+    const claim = await claimTrialDevice(admin, user.id, readDeviceHash(req))
+    if (claim === 'granted' || claim === 'device_used') {
+      const { data: refreshed } = await admin
+        .from('profiles')
+        .select('*')
+        .eq('id', user.id)
+        .maybeSingle()
+      if (refreshed) current = refreshed
+    }
+
+    return new Response(JSON.stringify({ ...current, trial_claim: claim }), { status: 200, headers })
 
   } catch (err: any) {
     console.error('[get-profile] Error:', err)

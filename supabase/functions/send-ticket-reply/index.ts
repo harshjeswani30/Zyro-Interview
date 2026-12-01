@@ -57,29 +57,45 @@ serve(async (req) => {
       throw new Error('Unauthorized')
     }
 
-    // 2. Only staff may send ticket-reply emails (audit C4).
-    const { data: byId } = await supabaseClient
+    // 2. Only staff may send ticket-reply emails (audit C4). The row is matched by
+    //    auth id; staff-desk claims email-provisioned rows on first sign-in, so the
+    //    old ilike heal-by-email (where `_`/`%` in an address acted as wildcards)
+    //    is gone.
+    const { data: perm } = await supabaseClient
       .from('staff_permissions')
-      .select('id')
+      .select('can_access_general, can_access_payment, can_access_feature_request')
       .eq('staff_id', user.id)
-      .limit(1)
-    if (!byId || byId.length === 0) {
-      // The row may predate the staff member's auth id (heal-by-email).
-      const { data: byEmail } = await supabaseClient
-        .from('staff_permissions')
-        .select('id')
-        .ilike('staff_email', user.email)
-        .limit(1)
-      if (!byEmail || byEmail.length === 0) {
-        throw new Error('Unauthorized — staff only')
-      }
+      .maybeSingle()
+    if (!perm) {
+      throw new Error('Unauthorized — staff only')
+    }
+    const allowedCategories = [
+      perm.can_access_general && 'general',
+      perm.can_access_payment && 'payment',
+      perm.can_access_feature_request && 'feature_request'
+    ].filter(Boolean)
+
+    const { ticketId, subject, replyText, isClosedOrResolved } = await req.json()
+
+    if (typeof ticketId !== 'string' || !replyText) {
+      throw new Error('Missing required fields: ticketId or replyText')
+    }
+    if (typeof replyText !== 'string' || replyText.length > 8000) {
+      throw new Error('Invalid reply text')
     }
 
-    const { ticketId, userEmail, subject, replyText, isClosedOrResolved } = await req.json()
-
-    if (!userEmail || !replyText || !ticketId) {
-      throw new Error('Missing required fields: ticketId, userEmail, or replyText')
+    // 3. The recipient is the ticket's own customer, looked up here — never an
+    //    address from the request (that let any staffer send Zyro-branded mail to
+    //    anyone) — and the ticket must sit in a category this staffer handles.
+    const { data: ticket } = await supabaseClient
+      .from('support_tickets')
+      .select('user_email, category')
+      .eq('id', ticketId)
+      .maybeSingle()
+    if (!ticket || !allowedCategories.includes(ticket.category) || !ticket.user_email) {
+      throw new Error('Ticket not found')
     }
+    const userEmail: string = ticket.user_email
 
     // Format subject & Threading Headers so email clients group into SAME thread
     // cleanSubject stays raw for the plain-text subject header; safeSubject is
