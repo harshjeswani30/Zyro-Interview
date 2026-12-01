@@ -1,19 +1,30 @@
 name: Release Desktop App
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      # Only cut a release when the app itself changes — docs, website, and
-      # workflow-only edits must not ship a new version to users.
-      - 'src/**'
-      - 'resources/**'
-      - 'build/**'
-      - 'electron-builder.yml'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
+  # Manual only: a push to main no longer cuts a release. Start a build with
+  # `pnpm release` (scripts/release.ps1) or the "Run workflow" button.
   workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump from the latest release'
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      version:
+        description: 'Exact version, e.g. 1.2.0 (overrides bump; leave empty)'
+        type: string
+        required: false
+        default: ''
+      notes:
+        description: 'What changed (optional, shown in the release notes)'
+        type: string
+        required: false
+        default: ''
+
+# Two releases at once would compute the same version; queue them instead.
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -36,32 +47,41 @@ jobs:
       - name: Determine next version from the latest published release
         id: next_version
         shell: bash
+        env:
+          BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          is_semver() { echo "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; }
           PKG_VERSION=$(node -p "require('./package.json').version")
           # gh prints API errors to stdout as JSON; only a tag-shaped value
           # (v1.2.3 or 1.2.3) counts as "a latest release exists".
           RAW_TAG=$(gh api "repos/$DOWNLOADS_REPO/releases/latest" --jq '.tag_name' 2>/dev/null || true)
-          if echo "$RAW_TAG" | grep -qE '^v?[0-9]+\.[0-9]+\.[0-9]+$'; then
-            LATEST_TAG="$RAW_TAG"
-          else
-            LATEST_TAG=""
-          fi
-          if [ -z "$LATEST_TAG" ]; then
-            # No release yet — the package.json version is the seed.
+          LATEST=""
+          if echo "$RAW_TAG" | grep -qE '^v?[0-9]+\.[0-9]+\.[0-9]+$'; then LATEST="${RAW_TAG#v}"; fi
+
+          if [ -n "$INPUT_VERSION" ]; then
+            NEXT="${INPUT_VERSION#v}"
+            if ! is_semver "$NEXT"; then echo "Version '$INPUT_VERSION' is not X.Y.Z" >&2; exit 1; fi
+            HIGHEST=$(printf '%s\n%s\n' "$LATEST" "$NEXT" | sort -V | tail -1)
+            if [ -n "$LATEST" ] && { [ "$HIGHEST" != "$NEXT" ] || [ "$LATEST" = "$NEXT" ]; }; then
+              echo "Version $NEXT must be higher than the latest release v$LATEST" >&2; exit 1
+            fi
+          elif [ -z "$LATEST" ]; then
+            # No release yet: the package.json version is the seed.
+            NEXT="$PKG_VERSION"
+          elif [ "$(printf '%s\n%s\n' "$LATEST" "$PKG_VERSION" | sort -V | tail -1)" = "$PKG_VERSION" ] && [ "$PKG_VERSION" != "$LATEST" ]; then
+            # package.json was set ahead of the last release on purpose: ship that.
             NEXT="$PKG_VERSION"
           else
-            # Seed with whichever is higher: the last release tag or the
-            # package.json version (tags can lag the version already shipping
-            # inside the assets, e.g. tag v1.0.0 carrying a 1.0.1 installer).
-            HIGHER=$(printf '%s\n%s\n' "${LATEST_TAG#v}" "$PKG_VERSION" | sort -V | tail -1)
-            IFS='.' read -r MAJOR MINOR PATCH <<< "$HIGHER"
-            NEXT="$MAJOR.$MINOR.$((PATCH + 1))"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$LATEST"
+            case "$BUMP" in
+              major) NEXT="$((MAJOR + 1)).0.0" ;;
+              minor) NEXT="$MAJOR.$((MINOR + 1)).0" ;;
+              *)     NEXT="$MAJOR.$MINOR.$((PATCH + 1))" ;;
+            esac
           fi
-          if ! echo "$NEXT" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "Computed invalid version: '$NEXT'" >&2
-            exit 1
-          fi
-          echo "Latest tag: ${LATEST_TAG:-none} | package.json: $PKG_VERSION | next: $NEXT"
+          if ! is_semver "$NEXT"; then echo "Computed invalid version: '$NEXT'" >&2; exit 1; fi
+          echo "Latest release: ${LATEST:-none} | package.json: $PKG_VERSION | bump: $BUMP | next: $NEXT"
           echo "version=$NEXT" >> "$GITHUB_OUTPUT"
 
   build:
@@ -153,24 +173,37 @@ jobs:
 
       - name: Create GitHub release with all installers
         shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          NOTES: ${{ inputs.notes }}
+          SOURCE_SHA: ${{ github.sha }}
         run: |
-          VERSION="${{ needs.version.outputs.version }}"
           TAG="v$VERSION"
           echo "Publishing $TAG with assets:"
           ls -la artifacts/
+
+          {
+            echo "Zyro AI desktop app v$VERSION."
+            echo
+            if [ -n "$NOTES" ]; then
+              echo "**What's new**"
+              echo "$NOTES"
+              echo
+            fi
+            echo "**Downloads**"
+            echo "- **Windows**: \`Zyro-Ai-Setup-$VERSION.exe\`"
+            echo "- **macOS** (Apple Silicon & Intel): \`zyro-ai-$VERSION.dmg\`"
+            echo
+            echo "The \`latest.yml\` / \`latest-mac.yml\` feeds power in-app auto-updates — do not delete them."
+            echo
+            # Read by scripts/release.ps1 to list what changed since this build.
+            echo "<!-- source-commit: $SOURCE_SHA -->"
+          } > notes.md
 
           if gh release view "$TAG" --repo "$DOWNLOADS_REPO" > /dev/null 2>&1; then
             echo "Release $TAG already exists (re-run?) — uploading assets with --clobber"
             gh release upload "$TAG" artifacts/* --repo "$DOWNLOADS_REPO" --clobber
           else
-            gh release create "$TAG" artifacts/* \
-              --repo "$DOWNLOADS_REPO" \
-              --title "Zyro AI v$VERSION" \
-              --notes "Desktop app release v$VERSION — built automatically from the main branch.
-
-          **Downloads**
-          - **Windows**: \`Zyro-Ai-Setup-$VERSION.exe\`
-          - **macOS** (Apple Silicon & Intel): \`zyro-ai-$VERSION.dmg\`
-
-          The \`latest.yml\` / \`latest-mac.yml\` feeds power in-app auto-updates — do not delete them."
+            gh release create "$TAG" artifacts/* --repo "$DOWNLOADS_REPO" \
+              --title "Zyro AI v$VERSION" --notes-file notes.md
           fi

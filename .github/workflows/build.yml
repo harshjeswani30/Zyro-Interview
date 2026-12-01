@@ -1,8 +1,8 @@
 name: Build Desktop App
 
 on:
-  # Pushes to main are handled by release.yml (which builds + releases).
-  # This workflow stays for PR validation and manual runs.
+  # Releases are manual (release.yml, started with `pnpm release`). This
+  # workflow only validates PRs and manual runs; it publishes nothing.
   pull_request:
     branches:
       - main
