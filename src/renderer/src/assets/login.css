@@ -110,6 +110,16 @@ input, textarea {
     }
 }
 
+@keyframes loginCardFade {
+    from {
+        opacity: 0;
+    }
+
+    to {
+        opacity: 1;
+    }
+}
+
 @keyframes slideUpFade {
     from {
         opacity: 0;
@@ -188,18 +198,19 @@ input, textarea {
     position: relative;
     z-index: 10;
     display: flex;
-    width: 100vw;
-    height: 100vh;
-    max-width: 768px;
-    max-height: 522px;
+    /* Fills the window edge to edge: the card used to stop at 768x522 inside an
+       860x560 (and resizable) window, leaving a floating card with gaps around it. */
+    width: 100%;
+    height: 100%;
     background: var(--card-bg);
     backdrop-filter: blur(50px);
     -webkit-backdrop-filter: blur(50px);
     border: none;
-    border-radius: 24px;
+    border-radius: 0;
     overflow: hidden;
     margin: 0;
-    animation: slideUpFade 0.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    /* Fade only: a slide-up would show a strip of background under a full-window card. */
+    animation: loginCardFade 0.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
     -webkit-app-region: drag;
 }
 
@@ -759,6 +770,14 @@ input, textarea {
 .google-icon-svg {
     width: 18px;
     height: 18px;
+}
+
+/* Maximized / large window: keep the form a readable column, centred in its panel. */
+@media (min-width: 1100px) {
+    .login-right-panel {
+        padding-left: max(48px, calc((60% - 420px) / 2));
+        padding-right: max(48px, calc((60% - 420px) / 2));
+    }
 }
 
 @media (max-width: 680px) {
